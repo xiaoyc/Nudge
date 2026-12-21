@@ -3,6 +3,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import type { Database } from "bun:sqlite";
 import type { TaskRow } from "@nudge/shared";
 import { withImmediateTransaction } from "../db/index.ts";
+import { mountWorkerSkills } from "../skills/index.ts";
 import type { ExecutorTransport } from "../transport/index.ts";
 import {
   findWorktreePathByBranch,
@@ -237,6 +238,7 @@ export async function nudgePrepare(
       const ctxDir = join(worktreePath!, ".nudge", "context");
       mkdirSync(skillsDir, { recursive: true });
       mkdirSync(ctxDir, { recursive: true });
+      mountWorkerSkills(db, task.instance_id, worktreePath!);
       if (opts?.contextDocs) {
         for (const [filename, content] of Object.entries(opts.contextDocs)) {
           const safeName = basename(filename);

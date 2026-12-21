@@ -6,8 +6,13 @@ import type { MessageDelivery, TaskRow, WsEvent } from "@nudge/shared";
 import { listMessagesSinceRev } from "../db/index.ts";
 import type { NudgeOrchestrator } from "../scheduler/index.ts";
 import type { ExecutorTransport } from "../transport/index.ts";
+import { approveMemoryProposal, createMemoryProposal, exportMemoryMirror, rejectMemoryProposal, upsertMemoryDoc } from "../memory/index.ts";
+import { bindSkillToInstance, importGitSkill, importLocalSkill, setSkillStatus } from "../skills/index.ts";
+import { cancelTicket } from "../tickets/index.ts";
 import {
   approveAndMergeTask,
+  resolveIntegrationAlert,
+  syncUpstream,
   getTaskRealDiff,
   handleWorkerEndTurn,
   initProjectBrainWorktree,
@@ -399,6 +404,94 @@ export function createConsoleServer(opts: ConsoleServerOptions) {
             const ok = opts.orchestrator.decidePermission(requestId, b.decision);
             if (!ok) return Response.json({ error: "Permission request not pending" }, { status: 404 });
             return Response.json({ ok: true });
+          }
+
+
+          // Upstream sync & alert resolution (Phase 1b)
+          const syncMatch = path.match(/^\/api\/projects\/([^/]+)\/sync-upstream$/);
+          if (syncMatch && method === "POST") {
+            const b = (await req.json().catch(() => ({}))) as { forceReset?: boolean };
+            const res = await syncUpstream(opts.db, opts.transport, decodeURIComponent(syncMatch[1]!), b);
+            broadcast({ type: "inbox_changed" });
+            return Response.json(res);
+          }
+          const resolveAlertMatch = path.match(/^\/api\/projects\/([^/]+)\/resolve-alert$/);
+          if (resolveAlertMatch && method === "POST") {
+            const b = (await req.json()) as { action: "accept" | "reset" };
+            const res = await resolveIntegrationAlert(opts.db, opts.transport, decodeURIComponent(resolveAlertMatch[1]!), b.action);
+            broadcast({ type: "inbox_changed" });
+            return Response.json(res);
+          }
+
+          // Memory SSOT & /review proposals (Phase 2)
+          if (path === "/api/memory/docs" && method === "GET") {
+            const docs = opts.db.query("SELECT * FROM memory_docs ORDER BY scope, rel_path").all();
+            return Response.json({ docs });
+          }
+          if (path === "/api/memory/docs" && method === "POST") {
+            const b = (await req.json()) as { scope: "shared" | "global" | "project"; botId?: string | null; projectId?: string | null; kind: "user_profile" | "bot_card" | "memory" | "topic" | "history"; relPath: string; title?: string; summary?: string; content: string };
+            const doc = upsertMemoryDoc(opts.db, b);
+            exportMemoryMirror(opts.db);
+            return Response.json({ doc });
+          }
+          if (path === "/api/memory/proposals" && method === "GET") {
+            const proposals = opts.db.query("SELECT * FROM memory_proposals ORDER BY created_at DESC").all();
+            return Response.json({ proposals });
+          }
+          if (path === "/api/memory/proposals" && method === "POST") {
+            const b = (await req.json()) as { instanceId: string; actionType: "update_memory" | "upsert_topic" | "archive_compact"; diffPreview: string; changes: any[] };
+            const proposal = createMemoryProposal(opts.db, b);
+            broadcast({ type: "inbox_changed" });
+            return Response.json({ proposal }, { status: 201 });
+          }
+          const mpApprove = path.match(/^\/api\/memory\/proposals\/([^/]+)\/approve$/);
+          if (mpApprove && method === "POST") {
+            const res = approveMemoryProposal(opts.db, decodeURIComponent(mpApprove[1]!));
+            if (res.outcome === "approved") exportMemoryMirror(opts.db);
+            broadcast({ type: "inbox_changed" });
+            return Response.json(res);
+          }
+          const mpReject = path.match(/^\/api\/memory\/proposals\/([^/]+)\/reject$/);
+          if (mpReject && method === "POST") {
+            rejectMemoryProposal(opts.db, decodeURIComponent(mpReject[1]!));
+            broadcast({ type: "inbox_changed" });
+            return Response.json({ ok: true });
+          }
+
+          // Skills market (Phase 2 & 3)
+          if (path === "/api/skills" && method === "GET") {
+            const skills = opts.db.query("SELECT * FROM skills ORDER BY created_at DESC").all();
+            const bindings = opts.db.query("SELECT * FROM instance_skills").all();
+            return Response.json({ skills, bindings });
+          }
+          if (path === "/api/skills/import" && method === "POST") {
+            const b = (await req.json()) as any;
+            const skill = b.sourceType === "git" ? importGitSkill(opts.db, b) : importLocalSkill(opts.db, b);
+            broadcast({ type: "inbox_changed" });
+            return Response.json({ skill }, { status: 201 });
+          }
+          if (path === "/api/skills/status" && method === "POST") {
+            const b = (await req.json()) as { skillId: string; version: string; status: "approved" | "disabled" };
+            setSkillStatus(opts.db, b.skillId, b.version, b.status);
+            broadcast({ type: "inbox_changed" });
+            return Response.json({ ok: true });
+          }
+          if (path === "/api/skills/bind" && method === "POST") {
+            const b = (await req.json()) as { instanceId: string; skillId: string; skillVersion: string; scope?: "brain" | "worker" | "both" };
+            bindSkillToInstance(opts.db, b.instanceId, b.skillId, b.skillVersion, b.scope);
+            return Response.json({ ok: true });
+          }
+
+          // Cross-bot Tickets (Phase 3)
+          if (path === "/api/tickets" && method === "GET") {
+            const tickets = opts.db.query("SELECT * FROM tickets ORDER BY updated_at DESC").all();
+            return Response.json({ tickets });
+          }
+          const tkCancel = path.match(/^\/api\/tickets\/([^/]+)\/cancel$/);
+          if (tkCancel && method === "POST") {
+            const ticket = cancelTicket(opts.db, decodeURIComponent(tkCancel[1]!));
+            broadcast({ type: "inbox_changed" });
+            return Response.json({ ticket });
           }
 
           return Response.json({ error: "Not Found" }, { status: 404 });

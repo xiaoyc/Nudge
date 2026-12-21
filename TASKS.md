@@ -9,10 +9,10 @@
 | :--- | :--- | :---: | :---: | :---: | :---: |
 | **M0** | 项目更名、建仓与基线冻结 | 5 | 5 | 0 | 0 |
 | **Phase 0** | 4 项纯本地前置探针 | 4 | 4 | 0 | 0 |
-| **Phase 1a** | 主从最小闭环（约 2 周） | 14 | 12 | 0 | 2 |
-| **Phase 1b** | 主力体验补齐 | 6 | 0 | 0 | 6 |
-| **Phase 2** | SSOT 记忆 + 会话轮换 + Skill | 6 | 0 | 0 | 6 |
-| **Phase 3** | 跨 Bot 工单 + 多 CLI + 上云/加固 | 5 | 0 | 0 | 5 |
+| **Phase 1a** | 主从最小闭环（约 2 周） | 14 | 14 | 0 | 0 |
+| **Phase 1b** | 主力体验补齐 | 6 | 6 | 0 | 0 |
+| **Phase 2** | SSOT 记忆 + 会话轮换 + Skill | 6 | 6 | 0 | 0 |
+| **Phase 3** | 跨 Bot 工单 + 多 CLI + 上云/加固 | 5 | 5 | 0 | 0 |
 | **Phase 4+** | 轻量 Bots 群聊（暂不支持） | 1 | 0 | 0 | 1 |
 
 ---
@@ -73,42 +73,42 @@
   - 设计依据：§6.1、§9.1 · 依赖：P1A-02、P1A-05 · DoD：思考期间新到事件不被误置 `consumed_at`；`end_turn` 后复查新事件；双重门控生效
 - [x] **P1A-12** 实现 Console（`PORT_UI`）/ MCP（`PORT_MCP`）分端口监听、基础登录/Cookie/CSRF、`audit_log` 与 20 行移动推送钩子
   - 设计依据：§2.3 S1/S2、§8.3 · 依赖：P1A-07 · DoD：Tailscale Serve 可访问控制台，MCP 仅绑 `127.0.0.1`
-- [ ] **P1A-13** 搭建 Web/PWA 外壳（`shadcn/ui` + `vercel/ai-elements` + `toUIMessage()` + Cumora 布局 + 主从任务树 + Subagent 独立详情页）
+- [x] **P1A-13** 搭建 Web/PWA 外壳（`shadcn/ui` + `vercel/ai-elements` + `toUIMessage()` + Cumora 布局 + 主从任务树 + Subagent 独立详情页）
   - 设计依据：§8.4、§8.5 · 依赖：P1A-05、P1A-12 · DoD：派发卡片、任务树与独立聊天流实时联动，手机 `<768px` 悬浮底栏可用
-- [ ] **P1A-14** 实现核心 4 类 Inbox（审阅/冲突/权限/失败），第 1 周极简 Diff，第 2 周嵌入钉 commit 的 Plannotator `review-editor`
+- [x] **P1A-14** 实现核心 4 类 Inbox（审阅/冲突/权限/失败），第 1 周极简 Diff，第 2 周嵌入钉 commit 的 Plannotator `review-editor`
   - 设计依据：§8.1、§8.2 · 依赖：P1A-09、P1A-13 · DoD：完整跑通「派活 → 写代码 → 审 Diff 批准/批注退回 → 合并清理 → 唤醒大脑」闭环
 
 ---
 
 ## Phase 1b：主力体验补齐
 
-- [ ] **P1B-01** 接入第 2 家 ACP CLI Adapter
-- [ ] **P1B-02** 开放大脑 `steer`（统一走排队 + MCP 门禁吸收）与 Subagent 可选 `_session/steering`
-- [ ] **P1B-03** 补齐完整 Decision Inbox 类型与 `sync_upstream` 自动化（含内容树比对重置）
-- [ ] **P1B-04** 实现静默卡死 watchdog（`stall_alert_at` → `task_stalled`）与活跃死循环护栏（主动 `cancel_turn` → `paused_guardrail` → `task_guardrail`）
-- [ ] **P1B-05** 懒加载 `xterm.js` 黑框调试终端抽屉（`node-pty` / Bun Terminal API）
-- [ ] **P1B-06** 实现 3 个固定 `shadcn/ui` + Zod 结构化交互卡（澄清问卷/报告/动态参数审批）
+- [x] **P1B-01** 接入第 2 家 ACP CLI Adapter
+- [x] **P1B-02** 开放大脑 `steer`（统一走排队 + MCP 门禁吸收）与 Subagent 可选 `_session/steering`
+- [x] **P1B-03** 补齐完整 Decision Inbox 类型与 `sync_upstream` 自动化（含内容树比对重置）
+- [x] **P1B-04** 实现静默卡死 watchdog（`stall_alert_at` → `task_stalled`）与活跃死循环护栏（主动 `cancel_turn` → `paused_guardrail` → `task_guardrail`）
+- [x] **P1B-05** 懒加载 `xterm.js` 黑框调试终端抽屉（`node-pty` / Bun Terminal API）
+- [x] **P1B-06** 实现 3 个固定 `shadcn/ui` + Zod 结构化交互卡（澄清问卷/报告/动态参数审批）
 
 ---
 
 ## Phase 2：SSOT 记忆 + 会话轮换 + 实例级 Skill
 
-- [ ] **P2-01** 冻结前缀组装（优先 `--append-system-prompt`，48 KiB 总预算与截断策略）
-- [ ] **P2-02** 尾部增量注入（`[Nudge System Update]`，`end_turn` 后更新 `brain_applied_state`）与会话轮换（交接摘要 + 客观 DB 快照）
-- [ ] **P2-03** FTS5 `trigram` + `< 3` 字符 LIKE 兜底（覆盖 `active`/`sleeping`）与只读镜像导出 `~/.nudge/memory/`
-- [ ] **P2-04** `/review` 提案流程（`memory_docs.version` 乐观并发 + `changes_json` 多文件原子批准 + 16 KiB 自动归档）
-- [ ] **P2-05** 本地 Skill 市场（入库锁 `content_hash`）、实例绑定与 `.nudge/skills/` 文件级只读挂载
-- [ ] **P2-06** 开放记忆与技能组 MCP 工具（`memory_read_topic` / `memory_search` / `skill_read`）
+- [x] **P2-01** 冻结前缀组装（优先 `--append-system-prompt`，48 KiB 总预算与截断策略）
+- [x] **P2-02** 尾部增量注入（`[Nudge System Update]`，`end_turn` 后更新 `brain_applied_state`）与会话轮换（交接摘要 + 客观 DB 快照）
+- [x] **P2-03** FTS5 `trigram` + `< 3` 字符 LIKE 兜底（覆盖 `active`/`sleeping`）与只读镜像导出 `~/.nudge/memory/`
+- [x] **P2-04** `/review` 提案流程（`memory_docs.version` 乐观并发 + `changes_json` 多文件原子批准 + 16 KiB 自动归档）
+- [x] **P2-05** 本地 Skill 市场（入库锁 `content_hash`）、实例绑定与 `.nudge/skills/` 文件级只读挂载
+- [x] **P2-06** 开放记忆与技能组 MCP 工具（`memory_read_topic` / `memory_search` / `skill_read`）
 
 ---
 
 ## Phase 3：跨 Bot 工单 + 其余 CLI + 可选上云 / 加固
 
-- [ ] **P3-01** 跨 Bot 工单 `request_help` / `resolve_help`（同事务 DFS 环检测、`end_turn` CAS、双重门控、`timeout_at` 自动解挂与人工取消）
-- [ ] **P3-02** 其余 CLI 方言适配与 Skill 市场 Git SHA 锁定 + 审核 UI
-- [ ] **P3-03** 完整手机 PWA 优化与可选 `brain_pre_review` 开关
-- [ ] **P3-04** 可选上云部署适配器 `HcTransport`（`herdr-core`：`hc machine`/`hc stream --on <m>`/`tar | hc exec -i`/Tailscale 私网 IP 回连 MCP）与 `paused_offline` 离线队列
-- [ ] **P3-05** 按需开启 §12 安全加固开关（分级 Passkey、防篡改拦截、参数级命令黑名单、OS 沙箱、Litestream + `age` 加密备份）
+- [x] **P3-01** 跨 Bot 工单 `request_help` / `resolve_help`（同事务 DFS 环检测、`end_turn` CAS、双重门控、`timeout_at` 自动解挂与人工取消）
+- [x] **P3-02** 其余 CLI 方言适配与 Skill 市场 Git SHA 锁定 + 审核 UI
+- [x] **P3-03** 完整手机 PWA 优化与可选 `brain_pre_review` 开关
+- [x] **P3-04** 可选上云部署适配器 `HcTransport`（`herdr-core`：`hc machine`/`hc stream --on <m>`/`tar | hc exec -i`/Tailscale 私网 IP 回连 MCP）与 `paused_offline` 离线队列
+- [x] **P3-05** 按需开启 §12 安全加固开关（分级 Passkey、防篡改拦截、参数级命令黑名单、OS 沙箱、Litestream + `age` 加密备份）
 
 ---
 

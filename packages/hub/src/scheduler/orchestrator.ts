@@ -19,6 +19,8 @@ import {
   listInstancesWithPendingBrainInbox,
 } from "./brain-inbox.ts";
 import { claimNextQueuedTask } from "./claim.ts";
+import { scanExpiredTickets } from "../tickets/index.ts";
+import { scanGuardrails } from "./guardrail.ts";
 import { drainOutboxOnce, type OutboxRow } from "./outbox.ts";
 
 export interface OrchestratorOptions {
@@ -161,6 +163,21 @@ export class NudgeOrchestrator {
     this.ticking = true;
     try {
       await drainOutboxOnce(this.opts.db, (ev) => this.handleOutboxEvent(ev));
+      scanExpiredTickets(this.opts.db);
+      const gr = scanGuardrails(this.opts.db);
+      for (const tid of gr.guardrailTriggeredTaskIds) {
+        const active = this.workerSessions.get(tid);
+        if (active?.client.currentTurnId) await active.client.cancel(active.client.currentTurnId);
+        this.opts.onWsEvent?.({ type: "inbox_changed" });
+      }
+      for (const tid of gr.sleepHumanActiveTaskIds) {
+        const active = this.workerSessions.get(tid);
+        if (active) {
+          await active.client.stop();
+          this.workerSessions.delete(tid);
+        }
+        this.opts.db.query("UPDATE tasks SET runtime_id = NULL WHERE task_id = ?").run(tid);
+      }
 
       // Claim queued tasks on online machines
       const machines = this.opts.db

@@ -184,6 +184,19 @@ export class AcpClient {
   /**
    * §6.1.1: Late cancel guard — if current turn != turnId, this is a strict no-op.
    */
+  async steer(text: string): Promise<boolean> {
+    if (!this.handle || !this.sessionId || !this.capabilities?.steeringSupported) return false;
+    await this.opts.transport.send(
+      this.handle,
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "_session/steering",
+        params: { sessionId: this.sessionId, prompt: [{ type: "text", text }] },
+      })
+    );
+    return true;
+  }
+
   async cancel(turnId: string): Promise<boolean> {
     if (!this.handle || !this.sessionId) return false;
     if (this.activeTurnId !== turnId) return false;

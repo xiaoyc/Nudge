@@ -93,3 +93,15 @@ export async function drainOutboxOnce(
   }
   return processed;
 }
+
+export function pauseOfflineMachineEvents(db: Database, machineId: string): number {
+  return db
+    .query("UPDATE outbox_events SET status = 'paused_offline', lease_until = NULL WHERE target_machine_id = ? AND status = 'pending'")
+    .run(machineId).changes;
+}
+
+export function resumeOnlineMachineEvents(db: Database, machineId: string): number {
+  return db
+    .query("UPDATE outbox_events SET status = 'pending', next_retry_at = 0 WHERE target_machine_id = ? AND status = 'paused_offline'")
+    .run(machineId).changes;
+}

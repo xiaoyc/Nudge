@@ -5,3 +5,7 @@ export * from "./mcp/index.ts";
 export * from "./worktree/index.ts";
 export * from "./scheduler/index.ts";
 export * from "./server/index.ts";
+export * from "./memory/index.ts";
+export * from "./skills/index.ts";
+export * from "./tickets/index.ts";
+export * from "./security/index.ts";

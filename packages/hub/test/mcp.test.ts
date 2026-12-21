@@ -140,11 +140,16 @@ describe("ScopeResolver, write gate (§6.1.3), and Phase 1 MCP tools", () => {
       expect(listRes.status).toBe(200);
       const listJson = (await listRes.json()) as any;
       expect(listJson.result.tools.map((t: any) => t.name)).toEqual([
+        "memory_read_topic",
+        "memory_search",
+        "skill_read",
         "delegate_task",
         "resume_task",
         "get_task_result",
         "list_tasks",
         "cancel_task",
+        "request_help",
+        "resolve_help",
       ]);
 
       const callRes = await fetch(url, {

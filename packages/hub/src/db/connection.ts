@@ -83,7 +83,26 @@ export function openDatabase(dbPath: string, opts?: { migrate?: boolean }): Data
   return db;
 }
 
+let txDepth = 0;
+
 export function withImmediateTransaction<T>(db: Database, fn: () => T): T {
+  if (db.inTransaction) {
+    const sp = `nudge_sp_${++txDepth}`;
+    db.exec(`SAVEPOINT ${sp}`);
+    try {
+      const result = fn();
+      db.exec(`RELEASE SAVEPOINT ${sp}`);
+      return result;
+    } catch (err) {
+      try {
+        db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+        db.exec(`RELEASE SAVEPOINT ${sp}`);
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
   db.exec("BEGIN IMMEDIATE");
   try {
     const result = fn();

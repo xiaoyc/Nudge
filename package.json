@@ -6,7 +6,7 @@
     "packages/*"
   ],
   "scripts": {
-    "typecheck": "tsc -p packages/shared/tsconfig.json --noEmit && tsc -p packages/hub/tsconfig.json --noEmit",
+    "typecheck": "tsc -p packages/shared/tsconfig.json --noEmit && tsc -p packages/hub/tsconfig.json --noEmit && tsc -p packages/web/tsconfig.json --noEmit",
     "test": "bun test",
     "dev:hub": "bun --watch packages/hub/src/main.ts",
     "dev:web": "bun --cwd packages/web run dev"

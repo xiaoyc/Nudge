@@ -1,0 +1,26 @@
+@import "tailwindcss";
+@source "../node_modules/streamdown/dist/*.js";
+
+@layer base {
+  body {
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  }
+  code, pre, .font-mono {
+    font-family: "JetBrains Mono", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.glass-tabbar {
+  background: rgba(255, 255, 255, 0.82);
+  backdrop-filter: blur(18px) saturate(1.4);
+  -webkit-backdrop-filter: blur(18px) saturate(1.4);
+}
+@media (prefers-color-scheme: dark) {
+  .glass-tabbar {
+    background: rgba(24, 24, 27, 0.82);
+  }
+}
