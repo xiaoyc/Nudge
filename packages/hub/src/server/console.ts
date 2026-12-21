@@ -278,12 +278,41 @@ export function createConsoleServer(opts: ConsoleServerOptions) {
               .query("SELECT * FROM projects WHERE project_id = ?")
               .get(inst.project_id) as ProjectRow;
             const diff = await getTaskRealDiff(opts.transport, project, task);
-            return Response.json(diff);
+            return Response.json({
+              ...diff,
+              status: task.status,
+              mergedSha: task.merged_sha,
+              errorMessage: task.error_message,
+              branchName: task.branch_name,
+            });
           }
 
           const approveMatch = path.match(/^\/api\/tasks\/([^/]+)\/approve$/);
           if (approveMatch && method === "POST") {
             const taskId = decodeURIComponent(approveMatch[1]!);
+            const task = opts.db.query("SELECT * FROM tasks WHERE task_id = ?").get(taskId) as TaskRow | null;
+            if (!task) return Response.json({ error: "Not found" }, { status: 404 });
+            if (task.status === "merged") {
+              return Response.json(
+                {
+                  error: "任务已合并，无需重复操作",
+                  code: "ALREADY_MERGED",
+                  status: "merged",
+                  mergedSha: task.merged_sha,
+                },
+                { status: 409 }
+              );
+            }
+            if (task.status !== "waiting_review") {
+              return Response.json(
+                {
+                  error: `当前任务状态为 ${task.status}，无法批准合并`,
+                  code: "INVALID_STATUS",
+                  status: task.status,
+                },
+                { status: 409 }
+              );
+            }
             const result = await approveAndMergeTask(
               opts.db,
               opts.transport,
@@ -291,7 +320,14 @@ export function createConsoleServer(opts: ConsoleServerOptions) {
               "human:console",
               { wtConfigPath: opts.wtConfigPath }
             );
+            const nextStatus =
+              result.outcome === "merged"
+                ? "merged"
+                : result.outcome === "conflict"
+                  ? "merge_conflict"
+                  : "waiting_review";
             broadcast({ type: "inbox_changed" });
+            broadcast({ type: "task_status", taskId, status: nextStatus, updatedAt: Date.now() });
             return Response.json(result);
           }
 
@@ -301,6 +337,16 @@ export function createConsoleServer(opts: ConsoleServerOptions) {
             const b = (await req.json()) as { feedback: string };
             const task = opts.db.query("SELECT * FROM tasks WHERE task_id = ?").get(taskId) as TaskRow | null;
             if (!task) return Response.json({ error: "Not found" }, { status: 404 });
+            if (!["waiting_review", "merge_conflict"].includes(task.status)) {
+              return Response.json(
+                {
+                  error: `当前任务状态为 ${task.status}，无法退回`,
+                  code: "INVALID_STATUS",
+                  status: task.status,
+                },
+                { status: 409 }
+              );
+            }
             const now = Date.now();
             const resumeMode = task.worktree_path && task.resources_released_at === null ? "resume" : "prepare";
             opts.db

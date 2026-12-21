@@ -1,14 +1,43 @@
 import type { MessageDelivery, MessageRow } from "@nudge/shared";
 
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  taskStatus?: string;
+  mergedSha?: string | null;
+
+  constructor(
+    message: string,
+    opts: { status: number; code?: string; taskStatus?: string; mergedSha?: string | null }
+  ) {
+    super(message);
+    this.name = "ApiError";
+    this.status = opts.status;
+    this.code = opts.code;
+    this.taskStatus = opts.taskStatus;
+    this.mergedSha = opts.mergedSha;
+  }
+}
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: "include",
     headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
     ...init,
   });
-  const data = await res.json().catch(() => ({}));
+  const data = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    code?: string;
+    status?: string;
+    mergedSha?: string | null;
+  };
   if (!res.ok) {
-    throw new Error((data as { error?: string }).error ?? `HTTP ${res.status}`);
+    throw new ApiError(data.error ?? `HTTP ${res.status}`, {
+      status: res.status,
+      code: data.code,
+      taskStatus: data.status,
+      mergedSha: data.mergedSha,
+    });
   }
   return data as T;
 }
@@ -83,8 +112,28 @@ export const api = {
   createBot: (display_name: string) => req<{ bot: any }>("/api/bots", { method: "POST", body: JSON.stringify({ display_name }) }),
   createInstance: (body: { bot_id: string; project_id: string; display_name: string; brain_cli?: string; worker_cli?: string }) =>
     req<{ instance: any }>("/api/instances", { method: "POST", body: JSON.stringify(body) }),
-  taskDiff: (taskId: string) => req<{ baseSha: string; headSha: string; stat: string; diff: string }>(`/api/tasks/${encodeURIComponent(taskId)}/diff`),
-  approveTask: (taskId: string) => req<{ outcome: string; mergedSha?: string; message?: string }>(`/api/tasks/${encodeURIComponent(taskId)}/approve`, { method: "POST" }),
+  taskDiff: (taskId: string) =>
+    req<{
+      baseSha: string;
+      headSha: string;
+      stat: string;
+      diff: string;
+      status: string;
+      mergedSha?: string | null;
+      errorMessage?: string | null;
+      branchName?: string;
+    }>(`/api/tasks/${encodeURIComponent(taskId)}/diff`),
+  approveTask: (taskId: string) =>
+    req<{
+      outcome: "merged" | "rebased_needs_rereview" | "conflict";
+      mergedSha?: string;
+      autoRebased?: boolean;
+      baseSha?: string;
+      headSha?: string;
+      reason?: "overlapping_files" | "checks_failed" | "strict_policy";
+      overlappingFiles?: string[];
+      message?: string;
+    }>(`/api/tasks/${encodeURIComponent(taskId)}/approve`, { method: "POST" }),
   rejectTask: (taskId: string, feedback: string) =>
     req<{ ok: boolean }>(`/api/tasks/${encodeURIComponent(taskId)}/reject`, { method: "POST", body: JSON.stringify({ feedback }) }),
   confirmHuman: (taskId: string) => req<{ status: string }>(`/api/tasks/${encodeURIComponent(taskId)}/confirm-human`, { method: "POST" }),

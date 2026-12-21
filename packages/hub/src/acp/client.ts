@@ -26,6 +26,7 @@ export interface AcpClientOptions {
   onWsEvent?: (ev: WsEvent) => void;
   onPermission?: (req: AcpPermissionRequest) => Promise<"allow" | "deny">;
   requestTimeoutMs?: number;
+  promptTimeoutMs?: number;
   flushIntervalMs?: number;
 }
 
@@ -160,10 +161,14 @@ export class AcpClient {
       .run(turnId, this.opts.channelId, now);
 
     try {
-      const resp = await this.sendRequest("session/prompt", {
-        sessionId: this.sessionId,
-        prompt: [{ type: "text", text }],
-      });
+      const resp = await this.sendRequest(
+        "session/prompt",
+        {
+          sessionId: this.sessionId,
+          prompt: [{ type: "text", text }],
+        },
+        this.opts.promptTimeoutMs ?? 300_000
+      );
       this.flushStreamBuffer();
       if (resp.error) {
         this.finishTurn(turnId, "cancelled");
@@ -173,6 +178,9 @@ export class AcpClient {
       this.finishTurn(turnId, stopReason === "cancelled" ? "cancelled" : "ended");
       return { stopReason, raw: resp.result ?? {} };
     } catch (err) {
+      if (err instanceof Error && err.message.includes("ACP request timeout (session/prompt)")) {
+        await this.cancel(turnId).catch(() => {});
+      }
       this.flushStreamBuffer();
       this.finishTurn(turnId, "cancelled");
       throw err;
@@ -224,23 +232,33 @@ export class AcpClient {
       .run(status, Date.now(), turnId);
   }
 
-  private sendRequest(method: string, params: Record<string, unknown>): Promise<JsonRpcResponse> {
-    return this.request({
-      jsonrpc: "2.0",
-      id: this.nextId++,
-      method,
-      params,
-    });
+  private sendRequest(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMsOverride?: number
+  ): Promise<JsonRpcResponse> {
+    return this.request(
+      {
+        jsonrpc: "2.0",
+        id: this.nextId++,
+        method,
+        params,
+      },
+      timeoutMsOverride
+    );
   }
 
-  private async request(req: {
-    jsonrpc: "2.0";
-    id: number;
-    method: string;
-    params?: Record<string, unknown>;
-  }): Promise<JsonRpcResponse> {
+  private async request(
+    req: {
+      jsonrpc: "2.0";
+      id: number;
+      method: string;
+      params?: Record<string, unknown>;
+    },
+    timeoutMsOverride?: number
+  ): Promise<JsonRpcResponse> {
     if (!this.handle) throw new Error("ACP client not started");
-    const timeoutMs = this.opts.requestTimeoutMs ?? 60_000;
+    const timeoutMs = timeoutMsOverride ?? this.opts.requestTimeoutMs ?? 60_000;
     const promise = new Promise<JsonRpcResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(req.id);

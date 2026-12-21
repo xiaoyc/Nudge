@@ -86,6 +86,14 @@ export default function App() {
       (ev: WsEvent) => {
         if (ev.type === "inbox_changed" || ev.type === "task_status") {
           void refreshAll();
+          if (
+            ev.type === "task_status" &&
+            diffTask &&
+            ev.taskId === diffTask.taskId &&
+            (ev.status === "merged" || ev.status === "cancelled")
+          ) {
+            setDiffTask(null);
+          }
         } else if (ev.type === "message_upsert") {
           if (ev.channelId === selectedChannel) {
             setStreamingText("");
@@ -110,7 +118,7 @@ export default function App() {
       }
     );
     return close;
-  }, [authed, refreshAll, loadMessages, selectedChannel]);
+  }, [authed, refreshAll, loadMessages, selectedChannel, diffTask]);
 
   useEffect(() => {
     if (authed && selectedChannel) {
@@ -139,6 +147,15 @@ export default function App() {
     }
     return null;
   }, [tree, selectedChannel]);
+
+  const activeDiffTask = useMemo(() => {
+    if (!diffTask) return undefined;
+    for (const inst of tree) {
+      const found = inst.tasks.find((t) => t.task_id === diffTask.taskId);
+      if (found) return found;
+    }
+    return undefined;
+  }, [tree, diffTask]);
 
   const uiMessages = useMemo(() => toUIMessages(messages), [messages]);
 
@@ -261,6 +278,9 @@ export default function App() {
           <InboxView
             items={inboxItems}
             onOpenDiff={(taskId, slug) => setDiffTask({ taskId, slug })}
+            onTaskMerged={(id) => {
+              setDiffTask((cur) => (cur?.taskId === id ? null : cur));
+            }}
             onRefresh={() => void refreshAll()}
           />
         )}
@@ -430,7 +450,9 @@ export default function App() {
           <DiffReviewDrawer
             taskId={diffTask.taskId}
             taskSlug={diffTask.slug}
+            taskStatus={activeDiffTask?.status}
             onClose={() => setDiffTask(null)}
+            onRefresh={() => void refreshAll()}
             onResolved={() => {
               setDiffTask(null);
               void refreshAll();

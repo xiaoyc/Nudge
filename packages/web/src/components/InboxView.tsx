@@ -1,7 +1,7 @@
 import React from "react";
 import { Check, Eye, RotateCcw, ShieldAlert } from "lucide-react";
 import { toast } from "sonner";
-import { api, type InboxItem } from "../lib/api.ts";
+import { ApiError, api, type InboxItem } from "../lib/api.ts";
 
 const LABELS: Record<string, string> = {
   review: "代码审阅",
@@ -22,10 +22,12 @@ const LABELS: Record<string, string> = {
 export function InboxView({
   items,
   onOpenDiff,
+  onTaskMerged,
   onRefresh,
 }: {
   items: InboxItem[];
   onOpenDiff: (taskId: string, slug?: string) => void;
+  onTaskMerged?: (taskId: string) => void;
   onRefresh: () => void;
 }) {
   const act = async (fn: () => Promise<unknown>, okMsg: string) => {
@@ -34,6 +36,44 @@ export function InboxView({
       toast.success(okMsg);
       onRefresh();
     } catch (err) {
+      toast.error(err instanceof Error ? err.message : "操作失败");
+    }
+  };
+
+  const approveFromInbox = async (taskId: string, slug?: string) => {
+    try {
+      const res = await api.approveTask(taskId);
+      if (res.outcome === "merged") {
+        toast.success(
+          res.autoRebased
+            ? `已自动 rebase 到最新基线并合并 (${res.mergedSha?.slice(0, 7)})`
+            : `已合并到集成分支 (${res.mergedSha?.slice(0, 7)})`
+        );
+        onTaskMerged?.(taskId);
+        onRefresh();
+      } else if (res.outcome === "rebased_needs_rereview") {
+        if (res.overlappingFiles?.length) {
+          toast.info(
+            `基线涉及重叠文件（${res.overlappingFiles.slice(0, 2).join(", ")}），已自动 rebase，请复审 Diff 后再合并`
+          );
+        } else if (res.reason === "checks_failed") {
+          toast.warning("自动 rebase 后检查未通过，请查看 Diff 复审或退回");
+        } else {
+          toast.info("基线已变化并自动 rebase，请复审 Diff 后再次合并");
+        }
+        onRefresh();
+        onOpenDiff(taskId, slug);
+      } else {
+        toast.error("出现合并冲突，已退回 Subagent");
+        onRefresh();
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.code === "ALREADY_MERGED") {
+        toast.info("该任务已合并");
+        onTaskMerged?.(taskId);
+        onRefresh();
+        return;
+      }
       toast.error(err instanceof Error ? err.message : "操作失败");
     }
   };
@@ -94,7 +134,7 @@ export function InboxView({
                     </button>
                     {it.item_type === "review" && (
                       <button
-                        onClick={() => act(() => api.approveTask(taskId), "已批准并触发合并")}
+                        onClick={() => void approveFromInbox(taskId, slug)}
                         className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs text-white"
                       >
                         批准合并

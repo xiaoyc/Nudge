@@ -20,12 +20,27 @@ function loadTaskAndProject(db: Database, taskId: string): { task: TaskRow; proj
   return { task, project };
 }
 
-function parseProjectConfig(configJson: string): { checksCmd?: string; autoCommit?: boolean } {
+function parseProjectConfig(configJson: string): {
+  checksCmd?: string;
+  autoCommit?: boolean;
+  driftMergePolicy?: "smart" | "strict";
+} {
   try {
-    return JSON.parse(configJson || "{}") as { checksCmd?: string; autoCommit?: boolean };
+    return JSON.parse(configJson || "{}") as {
+      checksCmd?: string;
+      autoCommit?: boolean;
+      driftMergePolicy?: "smart" | "strict";
+    };
   } catch {
     return {};
   }
+}
+
+function parseChangedFiles(stdout: string): string[] {
+  return stdout
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
 }
 
 /**
@@ -132,8 +147,38 @@ export async function getTaskRealDiff(
   task: TaskRow
 ): Promise<{ baseSha: string; headSha: string; stat: string; diff: string }> {
   const runner: WtRunnerOptions = { transport, machine: project.machine_id };
-  const baseSha = task.base_sha ?? (await gitRevParse(runner, project.repo_path, project.integration_branch));
-  const headSha = task.head_sha ?? (await gitRevParse(runner, project.repo_path, task.branch_name));
+  const resolvedBase = task.base_sha ?? null;
+  const resolvedHead =
+    task.status === "merged" && task.merged_sha
+      ? task.merged_sha
+      : task.head_sha ?? task.merged_sha ?? null;
+
+  if (!resolvedBase && !resolvedHead) {
+    return {
+      baseSha: "",
+      headSha: "",
+      stat: task.diff_summary ?? "",
+      diff: "",
+    };
+  }
+
+  let baseSha = resolvedBase ?? "";
+  let headSha = resolvedHead ?? "";
+  if (!baseSha) {
+    try {
+      baseSha = await gitRevParse(runner, project.repo_path, project.integration_branch);
+    } catch {
+      return { baseSha: "", headSha, stat: task.diff_summary ?? "", diff: "" };
+    }
+  }
+  if (!headSha) {
+    try {
+      headSha = await gitRevParse(runner, project.repo_path, task.branch_name);
+    } catch {
+      return { baseSha, headSha: "", stat: task.diff_summary ?? "", diff: "" };
+    }
+  }
+
   const [statRes, diffRes] = await Promise.all([
     runGit(runner, project.repo_path, ["diff", "--stat", `${baseSha}..${headSha}`]),
     runGit(runner, project.repo_path, ["diff", `${baseSha}..${headSha}`]),
@@ -141,14 +186,20 @@ export async function getTaskRealDiff(
   return {
     baseSha,
     headSha,
-    stat: statRes.stdout,
-    diff: diffRes.stdout,
+    stat: statRes.code === 0 ? statRes.stdout : task.diff_summary ?? "",
+    diff: diffRes.code === 0 ? diffRes.stdout : "",
   };
 }
 
 export type ApproveMergeResult =
-  | { outcome: "merged"; mergedSha: string }
-  | { outcome: "rebased_needs_rereview"; baseSha: string; headSha: string }
+  | { outcome: "merged"; mergedSha: string; autoRebased?: boolean; baseSha?: string }
+  | {
+      outcome: "rebased_needs_rereview";
+      baseSha: string;
+      headSha: string;
+      reason?: "overlapping_files" | "checks_failed" | "strict_policy";
+      overlappingFiles?: string[];
+    }
   | { outcome: "conflict"; message: string };
 
 /**
@@ -201,13 +252,37 @@ export async function approveAndMergeTask(
     ).run(project.project_id, taskId);
   };
 
+  const cfg = parseProjectConfig(project.config_json);
+  const policy = cfg.driftMergePolicy ?? "smart";
+  let autoRebased = false;
+  let effectiveChecksPassed = false;
+  if (task.checks_result) {
+    try {
+      effectiveChecksPassed = Boolean(JSON.parse(task.checks_result)?.passed);
+    } catch {
+      effectiveChecksPassed = false;
+    }
+  }
+  let actualTip = "";
+
   try {
-    // Step 2: check integration branch drift
-    const actualTip = await gitRevParse(runner, project.repo_path, project.integration_branch);
+    // Step 2: check integration branch drift (smart tiered merge)
+    actualTip = await gitRevParse(runner, project.repo_path, project.integration_branch);
     if (task.base_sha && task.base_sha !== actualTip) {
       if (!task.worktree_path || !existsSync(task.worktree_path)) {
         throw new Error(`Task worktree missing for rebase: ${task.worktree_path}`);
       }
+
+      const oldHead = task.head_sha ?? task.branch_name;
+      const [driftFilesRes, taskFilesRes] = await Promise.all([
+        runGit(runner, project.repo_path, ["diff", "--name-only", `${task.base_sha}..${actualTip}`]),
+        runGit(runner, project.repo_path, ["diff", "--name-only", `${task.base_sha}..${oldHead}`]),
+      ]);
+      const diffNamesOk = driftFilesRes.code === 0 && taskFilesRes.code === 0;
+      const driftSet = new Set(diffNamesOk ? parseChangedFiles(driftFilesRes.stdout) : []);
+      const taskFiles = diffNamesOk ? parseChangedFiles(taskFilesRes.stdout) : [];
+      const overlappingFiles = diffNamesOk ? taskFiles.filter((f) => driftSet.has(f)) : [];
+
       const rebaseRes = await runWt(runner, task.worktree_path, [
         "step",
         "rebase",
@@ -227,25 +302,83 @@ export async function approveAndMergeTask(
       }
 
       const newHead = await gitRevParse(runner, task.worktree_path, "HEAD");
-      const now = Date.now();
-      withImmediateTransaction(db, () => {
-        db.query(
-          "UPDATE tasks SET status = 'waiting_review', base_sha = ?, head_sha = ?, error_message = '基线已变化，已自动 rebase，请复审', status_changed_at = ?, updated_at = ? WHERE task_id = ?"
-        ).run(actualTip, newHead, now, now, taskId);
-        releaseLock();
-      });
-      return { outcome: "rebased_needs_rereview", baseSha: actualTip, headSha: newHead };
-    }
+      const statRes = await runGit(runner, project.repo_path, ["diff", "--stat", `${actualTip}..${newHead}`]);
+      const diffSummary = statRes.code === 0 ? statRes.stdout.trim() : task.diff_summary ?? "";
 
-    // Step 3: wt merge --no-remove (skip duplicate hooks when base unchanged and checks passed)
-    let checksPassed = false;
-    if (task.checks_result) {
-      try {
-        checksPassed = Boolean(JSON.parse(task.checks_result)?.passed);
-      } catch {
-        checksPassed = false;
+      let checksResultAfterRebase: string | null = null;
+      let checksOkAfterRebase = true;
+      if (cfg.checksCmd) {
+        const checkRes = await transport.exec(project.machine_id, ["sh", "-c", cfg.checksCmd], {
+          cwd: task.worktree_path,
+          timeoutMs: 180_000,
+        });
+        checksOkAfterRebase = checkRes.code === 0;
+        checksResultAfterRebase = JSON.stringify({
+          passed: checksOkAfterRebase,
+          code: checkRes.code,
+          output: (checkRes.stdout + checkRes.stderr).slice(0, 4000),
+        });
+      }
+
+      const canAutoMerge =
+        policy === "smart" && diffNamesOk && overlappingFiles.length === 0 && checksOkAfterRebase;
+
+      if (canAutoMerge) {
+        const now = Date.now();
+        db.query(
+          `UPDATE tasks SET
+            base_sha = ?,
+            head_sha = ?,
+            diff_summary = ?,
+            checks_result = COALESCE(?, checks_result),
+            updated_at = ?
+           WHERE task_id = ?`
+        ).run(actualTip, newHead, diffSummary, checksResultAfterRebase, now, taskId);
+        autoRebased = true;
+        effectiveChecksPassed = checksOkAfterRebase;
+      } else {
+        const reason: "overlapping_files" | "checks_failed" | "strict_policy" =
+          !diffNamesOk || overlappingFiles.length > 0
+            ? "overlapping_files"
+            : !checksOkAfterRebase
+              ? "checks_failed"
+              : "strict_policy";
+        const errorMessage =
+          reason === "overlapping_files"
+            ? overlappingFiles.length > 0
+              ? `基线已变化且涉及重叠文件（${overlappingFiles.slice(0, 3).join(", ")}${overlappingFiles.length > 3 ? " 等" : ""}），已自动 rebase，请复审后再合并`
+              : "基线已变化（无法确认改动文件交集），已自动 rebase，请复审后再合并"
+            : reason === "checks_failed"
+              ? "基线已变化，自动 rebase 后检查未通过，请复审或退回修复"
+              : "基线已变化，已自动 rebase，请复审后再合并";
+
+        const now = Date.now();
+        withImmediateTransaction(db, () => {
+          db.query(
+            `UPDATE tasks SET
+              status = 'waiting_review',
+              base_sha = ?,
+              head_sha = ?,
+              diff_summary = ?,
+              checks_result = COALESCE(?, checks_result),
+              error_message = ?,
+              status_changed_at = ?,
+              updated_at = ?
+             WHERE task_id = ?`
+          ).run(actualTip, newHead, diffSummary, checksResultAfterRebase, errorMessage, now, now, taskId);
+          releaseLock();
+        });
+        return {
+          outcome: "rebased_needs_rereview",
+          baseSha: actualTip,
+          headSha: newHead,
+          reason,
+          overlappingFiles,
+        };
       }
     }
+
+    // Step 3: wt merge --no-remove (skip duplicate hooks when checks already passed or unconfigured)
     const mergeArgs = [
       "merge",
       project.integration_branch,
@@ -254,7 +387,7 @@ export async function approveAndMergeTask(
       "--yes",
       "--no-remove",
     ];
-    if (checksPassed || !parseProjectConfig(project.config_json).checksCmd) {
+    if (effectiveChecksPassed || !cfg.checksCmd) {
       mergeArgs.push("--no-hooks");
     }
 
@@ -284,7 +417,7 @@ export async function approveAndMergeTask(
       );
       db.query(
         "INSERT INTO audit_log (actor, action, ref_type, ref_id, detail, created_at) VALUES (?, 'approve_merge', 'task', ?, ?, ?)"
-      ).run(actor, taskId, JSON.stringify({ mergedSha }), now);
+      ).run(actor, taskId, JSON.stringify({ mergedSha, autoRebased }), now);
     });
 
     // Step 5: sync _brain_ro
@@ -307,7 +440,11 @@ export async function approveAndMergeTask(
       );
     }
 
-    return { outcome: "merged", mergedSha };
+    return {
+      outcome: "merged",
+      mergedSha,
+      ...(autoRebased ? { autoRebased: true, baseSha: actualTip } : {}),
+    };
   } catch (err) {
     const now = Date.now();
     const message = err instanceof Error ? err.message : String(err);

@@ -49,6 +49,7 @@ interface ActiveWorkerSession {
 
 export class NudgeOrchestrator {
   private brainSessions = new Map<string, ActiveBrainSession>();
+  private brainBackoffUntil = new Map<string, number>();
   private workerSessions = new Map<string, ActiveWorkerSession>();
   private pendingPermissions = new Map<string, (decision: "allow" | "deny") => void>();
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -193,6 +194,7 @@ export class NudgeOrchestrator {
       // Check pending brain_inbox_events
       const instIds = listInstancesWithPendingBrainInbox(this.opts.db);
       for (const instanceId of instIds) {
+        if ((this.brainBackoffUntil.get(instanceId) ?? 0) > Date.now()) continue;
         const turnId = `turn_${randomUUID().slice(0, 8)}`;
         const batch = claimBrainInboxBatch(this.opts.db, instanceId, turnId, {
           debounceMs: this.opts.debounceMs ?? 5000,
@@ -350,8 +352,18 @@ export class NudgeOrchestrator {
       const session = await this.ensureBrainSession(instanceId);
       const res = await session.client.prompt(turnId, text);
       clean = res.stopReason === "end_turn";
+      if (clean) {
+        this.brainBackoffUntil.delete(instanceId);
+      }
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
       console.error(`[brain:${instanceId}] turn failed:`, err);
+      this.brainBackoffUntil.set(instanceId, Date.now() + 15_000);
+      if (msg.includes("timeout") || msg.includes("active ACP prompt")) {
+        const s = this.brainSessions.get(instanceId);
+        this.brainSessions.delete(instanceId);
+        await s?.client.stop().catch(() => {});
+      }
     } finally {
       const { hasMorePending } = finishBrainTurn(this.opts.db, instanceId, brainInboxEventIds, clean, Date.now(), turnId);
       // Drain any queued/redirect human messages or new brain inbox events immediately
@@ -366,7 +378,7 @@ export class NudgeOrchestrator {
           .get(inst.brain_channel_id) as { id: number; content: string } | null;
         if (nextHuman) {
           void this.runBrainPrompt(instanceId, nextHuman.content, [nextHuman.id], []);
-        } else if (hasMorePending) {
+        } else if (clean && hasMorePending) {
           void this.tick();
         }
       }
