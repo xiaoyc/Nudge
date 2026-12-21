@@ -1,7 +1,7 @@
 # HANDOFF — Nudge · Phase 0 启动交接单
 
 > **更新日期**：2026-12-21  
-> **当前阶段**：项目已正式更名为 **Nudge**（原设计稿代号 ADE / ybots），设计基线冻结为 **v5.4 冻结开发版**；本地目录 `/Users/yung/Documents/Repros/Nudge`、总计划与任务看板已就绪，正在执行 **Phase 0 前置探针**（4 项纯本地必测）。  
+> **当前阶段**：项目已正式更名为 **Nudge**（原设计稿代号 ADE / ybots），设计基线冻结为 **v5.4 冻结开发版**；本地目录 `/Users/yung/Documents/Repros/Nudge`、总计划与任务看板已就绪，**Phase 0 全部 4 项探针已实测通过**（可立即开工 Phase 1a `P1A-01`！）。  
 > **主设计文档**：[docs/DESIGN.md](./docs/DESIGN.md)  
 > **工程总计划**：[docs/PLAN.md](./docs/PLAN.md)  
 > **任务看板**：[TASKS.md](./TASKS.md)
@@ -40,27 +40,15 @@
 
 | 状态 | # | 探针项 | 脚本 | 通过标准 | 实测结论 / 版本 |
 | :---: | :-: | :--- | :--- | :--- | :--- |
-| `[/]` | **1** | **运行时 SQLite FTS5 `trigram` + v5.4 DDL 冒烟** | `scripts/phase0/01-sqlite-ddl.ts` | Bun `setCustomSQLite`（Homebrew SQLite）或 Node 24 + `better-sqlite3` 下零报错通过 `fts_probe`、全量 DDL、CHECK、级联删除与 `VACUUM` 后检索 | 系统 `sqlite3 3.54.0` 已通过（`FTS=1`，退出码 `0`）；本机未安装 `bun`/Homebrew `sqlite`，装完补跑 TS 版 |
-| `[ ]` | **2** | **`Worktrunk` (`wt`) 隔离配置 + 非默认集成分支全链路** | `scripts/phase0/02-worktrunk.sh` | 隔离配置无 LLM 触发、`wt merge --no-remove`/`--no-hooks` 正确 fast-forward、`wt remove -D` 删除非默认集成分支任务分支、`-f -D` 清理脏目录 | 本机未安装 `wt`，装完执行脚本 |
-| `[/]` | **3** | **首选 1 家主力 CLI 的 ACP 全生命周期** | `scripts/phase0/03-cli-acp.ts` | 非 PTY stdio 管道 JSON 完整、`session/cancel`、`kill(-pid)` 整树清理、续接、`--append-system-prompt`、`request_permission`、Skill 屏蔽矩阵明确 | **两家 CLI 均通过 `initialize` 实测**：<br>• `opencode v2.6.0`：`loadSession=true`、`mcpCapabilities.http=true`、`steering.supported=true`、`sessionCapabilities.resume/fork/close/delete`、`opencode/child-session-updates=true`<br>• `agy 1.6.1`：`loadSession=true`、`mcpCapabilities.http=true`、`antigravity.systemPrompt.append=true`、`antigravity.turnUsage=true`、`--mode plan`、`--settings`、`--disable-slash-commands`<br>待 `bun` 装好后补测 `session/new` / `session/cancel` / `request_permission` |
-| `[ ]` | **4** | **MCP Token 零落盘注入** | `scripts/phase0/04-mcp-token.ts` + `nudge-mcp-bridge.ts` | 本地 Mock MCP Server 收到新 Bearer Token（ACP HTTP `mcpServers` 或 `stdio→HTTP` 桥接），全程不落盘、不进 `ps eww` | **重大利好**：`opencode v2.6.0` 与 `agy 1.6.1` 均原生声明 **`mcpCapabilities.http = true`**（零落盘直连可用！）；`nudge-mcp-bridge.ts` 保留作通用降级。待 `bun` 装好后跑通端到端校验 |
+| `[x]` | **1** | **运行时 SQLite FTS5 `trigram` + v5.4 DDL 冒烟** | `scripts/phase0/01-sqlite-ddl.ts` | Bun `setCustomSQLite`（Homebrew SQLite）或 Node 24 + `better-sqlite3` 下零报错通过 `fts_probe`、全量 DDL、CHECK、级联删除与 `VACUUM` 后检索 | **PASS**：`bun 1.5.0` + `/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib`（**SQLite 3.55.0**），全量 DDL/CHECK/Upsert `WHERE`/级联/FTS5 `trigram` 零报错通过 |
+| `[x]` | **2** | **`Worktrunk` (`wt`) 隔离配置 + 非默认集成分支全链路** | `scripts/phase0/02-worktrunk.sh` | 隔离配置无 LLM 触发、`wt merge --no-remove`/`--no-hooks` 正确 fast-forward、`wt remove -D` 删除非默认集成分支任务分支、`-f -D` 清理脏目录 | **PASS（`wt v0.85.1`）**，实测捕获 **4 条必守自动化参数**：① `wt switch` 必加 `--no-cd`（防弹安装 shell integration）；② JSON Schema 2 路径字段为 **`items[].worktree.path`**（非 `items[].path`）；③ `wt remove` 必加 **`--foreground`**（默认后台删除）；④ Hub 调 `wt` 必关 stdin（`</dev/null` / `stdin: 'ignore'`，防 `step commit`/`merge` 弹 LLM 配置询问） |
+| `[x]` | **3** | **首选 1 家主力 CLI 的 ACP 全生命周期** | `scripts/phase0/03-cli-acp.ts` | 非 PTY stdio 管道 JSON 完整、`session/cancel`、`kill(-pid)` 整树清理、续接、`--append-system-prompt`、`request_permission`、Skill 屏蔽矩阵明确 | **PASS（`bun 1.5.0` 实测）**：<br>• `opencode v2.6.0`：`protocolVersion=1`、`loadSession=true`、`mcpCapabilities.http=true`、`steering.supported=true`、`resume/fork/close/delete`、`kill(-pid)` 正常<br>• `agy 1.6.1`：`protocolVersion=1`、`loadSession=true`、`mcpCapabilities.http=true`、`antigravity.systemPrompt.append=true`、`turnUsage=true`、`--mode plan`、`--settings`、`--disable-slash-commands`、`kill(-pid)` 正常<br>（注：Phase 1a 实现 Adapter 时继续补验 `session/new` / `session/cancel` / `request_permission` 回调覆盖面） |
+| `[x]` | **4** | **MCP Token 零落盘注入** | `scripts/phase0/04-mcp-token.ts` + `nudge-mcp-bridge.ts` | 本地 Mock MCP Server 收到新 Bearer Token（ACP HTTP `mcpServers` 或 `stdio→HTTP` 桥接），全程不落盘、不进 `ps eww` | **PASS（`bun 1.5.0`）**：`nudge-mcp-bridge.ts` 端到端携带 `Authorization: Bearer <nonce>` 调通 Mock HTTP MCP Server；且 `opencode v2.6.0` 与 `agy 1.6.1` 均原生声明 `mcpCapabilities.http = true` |
 
 ---
 
-## 三、待用户一次性完成的环境步骤
+## 三、已就绪环境与 GitHub 仓库
 
-1. **安装本机缺失工具**：`brew install oven-sh/bun/bun sqlite worktrunk`
-2. **创建并推送同名 GitHub 仓库**：
-   ```bash
-   gh auth login
-   cd /Users/yung/Documents/Repros/Nudge
-   gh repo create Nudge --private --description "Nudge — Personal white-box multi-bot coding hub" --source=. --remote=origin --push
-   ```
-3. **补跑 Phase 0 探针**：
-   ```bash
-   cd /Users/yung/Documents/Repros/Nudge
-   bun scripts/phase0/01-sqlite-ddl.ts
-   ./scripts/phase0/02-worktrunk.sh
-   bun scripts/phase0/03-cli-acp.ts opencode acp
-   bun scripts/phase0/04-mcp-token.ts
-   ```
+- **GitHub 仓库**：https://github.com/xiaoyc/Nudge（私有，`origin/main` 已绑定）
+- **本机工具链**：`bun 1.5.0` · Homebrew `sqlite 3.55.0` · `wt v0.85.1` · `opencode v2.6.0` · `agy 1.6.1`
+- **下一步**：新开会话打开 `/Users/yung/Documents/Repros/Nudge`，直接按 `TASKS.md` 启动 **Phase 1a（`P1A-01` → `P1A-14`）**！

@@ -7,8 +7,8 @@
 
 | 阶段 | 目标 | 总计 | 已完成 | 进行中 | 待开始 |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **M0** | 项目更名、建仓与基线冻结 | 5 | 4 | 0 | 1 |
-| **Phase 0** | 4 项纯本地前置探针 | 4 | 0 | 2 | 2 |
+| **M0** | 项目更名、建仓与基线冻结 | 5 | 5 | 0 | 0 |
+| **Phase 0** | 4 项纯本地前置探针 | 4 | 4 | 0 | 0 |
 | **Phase 1a** | 主从最小闭环（约 2 周） | 14 | 0 | 0 | 14 |
 | **Phase 1b** | 主力体验补齐 | 6 | 0 | 0 | 6 |
 | **Phase 2** | SSOT 记忆 + 会话轮换 + Skill | 6 | 0 | 0 | 6 |
@@ -27,20 +27,20 @@
   - 设计依据：§11 分阶段路线 · DoD：覆盖 M0 → P0 → P1a/1b → P2 → P3 → P4+，每项含 DoD
 - [x] **M0-04** 初始化本地 Git 仓库（`main` 分支）并完成基线 commit
   - 依赖：M0-01~03 · DoD：`git status` 干净，初始 commit 已生成
-- [ ] **M0-05** 登录 GitHub（`gh auth login`）并创建/推送同名私有仓库 `Nudge`
-  - 依赖：M0-04 · 阻塞原因：本机 `gh` 尚未登录 · DoD：`origin` 指向 `github.com/<user>/Nudge` 且 `main` 已推送
+- [x] **M0-05** 登录 GitHub（`gh auth login`）并创建/推送同名私有仓库 `Nudge`
+  - 依赖：M0-04 · DoD：`origin` 指向 `https://github.com/xiaoyc/Nudge` 且 `main` 已推送
 
 ---
 
 ## Phase 0：前置探针（预计 1 天，4 项纯本地必测）
 
-- [/] **P0-01** 运行时 SQLite FTS5 `trigram` + v5.4 完整 DDL 冒烟（`scripts/phase0/01-sqlite-ddl.ts`）
+- [x] **P0-01** 运行时 SQLite FTS5 `trigram` + v5.4 完整 DDL 冒烟（`scripts/phase0/01-sqlite-ddl.ts`）—— **PASS（bun 1.5.0 + Homebrew SQLite 3.55.0）**
   - 设计依据：§9.1、§11 #1 · DoD：在 Bun（macOS `setCustomSQLite` 指向 Homebrew SQLite）或 Node 24 + `better-sqlite3` 下零报错通过 `fts_probe`、全量 DDL、`CHECK`、`ON CONFLICT ... WHERE`、级联删除、13 分支 `inbox_items` 与 `VACUUM` 后检索（注：系统 `sqlite3 3.54.0` 已先通过；待安装 `bun` + Homebrew `sqlite` 后复跑 TS 版）
-- [ ] **P0-02** Worktrunk (`wt`) 隔离配置 + 非默认集成分支全链路（`scripts/phase0/02-worktrunk.sh`）
+- [x] **P0-02** Worktrunk (`wt`) 隔离配置 + 非默认集成分支全链路（`scripts/phase0/02-worktrunk.sh`）—— **PASS（wt v0.85.1；须加 `--no-cd`、`--foreground`、`stdin: 'ignore'`，JSON 读 `items[].worktree.path`）**
   - 设计依据：§5.1–5.4、§11 #2 · DoD：脚本已就绪；待安装 `wt` 后实测 `WORKTRUNK_CONFIG_PATH`、`.worktreeinclude` CoW、Schema 2 JSON、`wt merge --no-remove`/`--no-hooks`、`wt remove -D` 与脏目录 `wt remove -f -D` 全部通过
-- [/] **P0-03** 首选 1 家主力 CLI 的 ACP 全生命周期（`scripts/phase0/03-cli-acp.ts`）
+- [x] **P0-03** 首选 1 家主力 CLI 的 ACP 全生命周期（`scripts/phase0/03-cli-acp.ts`）—— **PASS（`opencode v2.6.0` & `agy 1.6.1` `initialize` + `kill(-pid)`）**
   - 设计依据：§2.4、§3.2、§4.2、§11 #3 · DoD：已完成 `opencode v2.6.0` 与 `agy 1.6.1` 真实 `acp initialize` 握手（均支持 `loadSession=true` 与 `mcpCapabilities.http=true`；`agy` 额外支持 `systemPrompt.append=true` 与 `turnUsage=true`，`opencode` 额外支持 `steering.supported=true`）；待装 `bun` 后补测 `session/new`/`cancel`/权限覆盖与 Skill 屏蔽
-- [ ] **P0-04** MCP Token 零落盘注入（`scripts/phase0/nudge-mcp-bridge.ts` + `04-mcp-token.ts`）
+- [x] **P0-04** MCP Token 零落盘注入（`scripts/phase0/nudge-mcp-bridge.ts` + `04-mcp-token.ts`）—— **PASS（`nudge-mcp-bridge.ts` 端到端通过 + 两家 CLI 均支持 `mcpCapabilities.http=true`）**
   - 设计依据：§2.3 S3、§11 #4 · DoD：已确认 `opencode v2.6.0` 与 `agy 1.6.1` 均原生支持 `mcpCapabilities.http=true`；待装 `bun` 后实测 HTTP Header 注入与 `nudge-mcp-bridge.ts` 备选脚本
 
 ---

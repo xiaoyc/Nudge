@@ -304,6 +304,7 @@ Phase 1~2 在本机同机运行稳定后，**Phase 3 可按需将 Hub 部署至�
   * **配置隔离（必做）**：Hub 调用所有 `wt` 命令时统一注入环境变量 **`WORKTRUNK_CONFIG_PATH=~/.nudge/wt-automation.toml`**（禁用 `[commit.generation]` 防止误触宿主机 LLM 提交信息生成或挂死等待 `/dev/tty`；固定 `[list] json-schema = 2` 与统一 `worktree-path` 模板）；
   * ADE 专属补充配置（如基线变化是否自动复审、活跃死循环阈值、未提交自动 commit 策略）存入 `projects.config_json`；
   * **工作目录（`cwd`）约定**：`wt step commit / rebase` 在 `task.worktree_path` 下执行；`wt switch -c / wt merge --branch / wt remove / wt list` 在 `project.repo_path` 下执行。
+  * **Phase 0 实测 4 条必守自动化参数（`wt v0.85.1`）**：① `wt switch -c` 必加 `--no-cd`（防未装 shell integration 时弹交互提示）；② `wt list --format=json`（Schema 2）工作树路径字段为 **`items[].worktree.path`**（非 `items[].path`）；③ `wt remove` 必加 **`--foreground`**（默认后台删除，否则 Hub 无法在返回时确认删除完成并安全释放端口）；④ Hub 调所有 `wt` 子命令必关闭 stdin（`stdin: 'ignore'` / `</dev/null`，防 `step commit`/`merge` 弹 LLM 提交信息配置询问）。
 * **`nudge-prepare` 退化为 4 步极薄封装**：只做 `wt` 不管的 3 件事（`.env` 补拷贝、`.nudge/` 只读挂载、`port_offset` 与 DB 账本）。内置 trap 回滚，每步写 `tasks.prep_step`，崩溃后可从断点幂等重入。
 
 > 若目标环境暂未安装 `wt` 或 Phase 0 验证发现不兼容边缘场景，可回退为纯 `git worktree` 薄封装，接口与 DB 结构完全不变。
