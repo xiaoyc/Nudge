@@ -40,10 +40,10 @@
 
 | 状态 | # | 探针项 | 脚本 | 通过标准 | 实测结论 / 版本 |
 | :---: | :-: | :--- | :--- | :--- | :--- |
-| `[/]` | **1** | **运行时 SQLite FTS5 `trigram` + v5.4 DDL 冒烟** | `scripts/phase0/01-sqlite-ddl.ts` | Bun `setCustomSQLite`（Homebrew SQLite）或 Node 24 + `better-sqlite3` 下零报错通过 `fts_probe`、全量 DDL、CHECK、级联删除与 `VACUUM` 后检索 | 待回填 |
-| `[ ]` | **2** | **`Worktrunk` (`wt`) 隔离配置 + 非默认集成分支全链路** | `scripts/phase0/02-worktrunk.sh` | 隔离配置无 LLM 触发、`wt merge --no-remove`/`--no-hooks` 正确 fast-forward、`wt remove -D` 删除非默认集成分支任务分支、`-f -D` 清理脏目录 | 待回填 |
-| `[/]` | **3** | **首选 1 家主力 CLI 的 ACP 全生命周期** | `scripts/phase0/03-cli-acp.ts` | 非 PTY stdio 管道 JSON 完整、`session/cancel`、`kill(-pid)` 整树清理、续接、`--append-system-prompt`、`request_permission`、Skill 屏蔽矩阵明确 | 待回填 |
-| `[ ]` | **4** | **MCP Token 零落盘注入** | `scripts/phase0/04-mcp-token.ts` + `nudge-mcp-bridge.ts` | 本地 Mock MCP Server 收到新 Bearer Token（ACP HTTP `mcpServers` 或 `stdio→HTTP` 桥接），全程不落盘、不进 `ps eww` | 待回填 |
+| `[/]` | **1** | **运行时 SQLite FTS5 `trigram` + v5.4 DDL 冒烟** | `scripts/phase0/01-sqlite-ddl.ts` | Bun `setCustomSQLite`（Homebrew SQLite）或 Node 24 + `better-sqlite3` 下零报错通过 `fts_probe`、全量 DDL、CHECK、级联删除与 `VACUUM` 后检索 | 系统 `sqlite3 3.54.0` 已通过（`FTS=1`，退出码 `0`）；本机未安装 `bun`/Homebrew `sqlite`，装完补跑 TS 版 |
+| `[ ]` | **2** | **`Worktrunk` (`wt`) 隔离配置 + 非默认集成分支全链路** | `scripts/phase0/02-worktrunk.sh` | 隔离配置无 LLM 触发、`wt merge --no-remove`/`--no-hooks` 正确 fast-forward、`wt remove -D` 删除非默认集成分支任务分支、`-f -D` 清理脏目录 | 本机未安装 `wt`，装完执行脚本 |
+| `[/]` | **3** | **首选 1 家主力 CLI 的 ACP 全生命周期** | `scripts/phase0/03-cli-acp.ts` | 非 PTY stdio 管道 JSON 完整、`session/cancel`、`kill(-pid)` 整树清理、续接、`--append-system-prompt`、`request_permission`、Skill 屏蔽矩阵明确 | **两家 CLI 均通过 `initialize` 实测**：<br>• `opencode v2.6.0`：`loadSession=true`、`mcpCapabilities.http=true`、`steering.supported=true`、`sessionCapabilities.resume/fork/close/delete`、`opencode/child-session-updates=true`<br>• `agy 1.6.1`：`loadSession=true`、`mcpCapabilities.http=true`、`antigravity.systemPrompt.append=true`、`antigravity.turnUsage=true`、`--mode plan`、`--settings`、`--disable-slash-commands`<br>待 `bun` 装好后补测 `session/new` / `session/cancel` / `request_permission` |
+| `[ ]` | **4** | **MCP Token 零落盘注入** | `scripts/phase0/04-mcp-token.ts` + `nudge-mcp-bridge.ts` | 本地 Mock MCP Server 收到新 Bearer Token（ACP HTTP `mcpServers` 或 `stdio→HTTP` 桥接），全程不落盘、不进 `ps eww` | **重大利好**：`opencode v2.6.0` 与 `agy 1.6.1` 均原生声明 **`mcpCapabilities.http = true`**（零落盘直连可用！）；`nudge-mcp-bridge.ts` 保留作通用降级。待 `bun` 装好后跑通端到端校验 |
 
 ---
 

@@ -39,9 +39,9 @@
 - [ ] **P0-02** Worktrunk (`wt`) 隔离配置 + 非默认集成分支全链路（`scripts/phase0/02-worktrunk.sh`）
   - 设计依据：§5.1–5.4、§11 #2 · DoD：脚本已就绪；待安装 `wt` 后实测 `WORKTRUNK_CONFIG_PATH`、`.worktreeinclude` CoW、Schema 2 JSON、`wt merge --no-remove`/`--no-hooks`、`wt remove -D` 与脏目录 `wt remove -f -D` 全部通过
 - [/] **P0-03** 首选 1 家主力 CLI 的 ACP 全生命周期（`scripts/phase0/03-cli-acp.ts`）
-  - 设计依据：§2.4、§3.2、§4.2、§11 #3 · DoD：完成本机已装 CLI（`opencode` / `agy`）`--help` 与 `initialize` 能力实测，确认 `loadSession`、`--append-system-prompt`、`request_permission`、Skill 屏蔽及 `kill(-pid)` 整树清理矩阵写入 `HANDOFF.md`
+  - 设计依据：§2.4、§3.2、§4.2、§11 #3 · DoD：已完成 `opencode v2.6.0` 与 `agy 1.6.1` 真实 `acp initialize` 握手（均支持 `loadSession=true` 与 `mcpCapabilities.http=true`；`agy` 额外支持 `systemPrompt.append=true` 与 `turnUsage=true`，`opencode` 额外支持 `steering.supported=true`）；待装 `bun` 后补测 `session/new`/`cancel`/权限覆盖与 Skill 屏蔽
 - [ ] **P0-04** MCP Token 零落盘注入（`scripts/phase0/nudge-mcp-bridge.ts` + `04-mcp-token.ts`）
-  - 设计依据：§2.3 S3、§11 #4 · DoD：待安装 `bun` 后验证本地 Mock HTTP MCP Server 通过 ACP HTTP `mcpServers` Header 或 15 行 `stdio→HTTP` 桥接脚本收到新 Bearer Token，且全程不落盘、不进 `ps eww`
+  - 设计依据：§2.3 S3、§11 #4 · DoD：已确认 `opencode v2.6.0` 与 `agy 1.6.1` 均原生支持 `mcpCapabilities.http=true`；待装 `bun` 后实测 HTTP Header 注入与 `nudge-mcp-bridge.ts` 备选脚本
 
 ---
 
