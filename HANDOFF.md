@@ -1,7 +1,7 @@
 # HANDOFF — Nudge · Phase 0 启动交接单
 
 > **更新日期**：2026-12-21  
-> **当前阶段**：项目已正式更名为 **Nudge**（原设计稿代号 ADE / ybots），设计基线冻结为 **v5.4 冻结开发版**；本地目录 `/Users/yung/Documents/Repros/Nudge`、总计划与任务看板已就绪，**Phase 0 全部 4 项探针已实测通过**（可立即开工 Phase 1a `P1A-01`！）。  
+> **当前阶段**：项目已正式更名为 **Nudge**（原设计稿代号 ADE / ybots），设计基线冻结为 **v5.4 冻结开发版**；本地目录 `/Users/yung/Documents/Repros/Nudge`、总计划与任务看板已就绪，**Phase 1a Batch 1（`P1A-01` ~ `P1A-07`）已完成并验证通过**（19/19 tests pass，含 2 个真实 `opencode-go/deepseek-v4.1-flash` 端到端测试）；正在推进 Batch 2（`P1A-08` ~ `P1A-14`）。  
 > **主设计文档**：[docs/DESIGN.md](./docs/DESIGN.md)  
 > **工程总计划**：[docs/PLAN.md](./docs/PLAN.md)  
 > **任务看板**：[TASKS.md](./TASKS.md)

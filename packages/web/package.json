@@ -1,0 +1,9 @@
+{
+  "name": "@nudge/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "echo 'Web UI will be implemented in Phase 1a Batch 2 (P1A-13)'"
+  }
+}

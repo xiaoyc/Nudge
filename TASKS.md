@@ -9,7 +9,7 @@
 | :--- | :--- | :---: | :---: | :---: | :---: |
 | **M0** | 项目更名、建仓与基线冻结 | 5 | 5 | 0 | 0 |
 | **Phase 0** | 4 项纯本地前置探针 | 4 | 4 | 0 | 0 |
-| **Phase 1a** | 主从最小闭环（约 2 周） | 14 | 0 | 0 | 14 |
+| **Phase 1a** | 主从最小闭环（约 2 周） | 14 | 7 | 0 | 7 |
 | **Phase 1b** | 主力体验补齐 | 6 | 0 | 0 | 6 |
 | **Phase 2** | SSOT 记忆 + 会话轮换 + Skill | 6 | 0 | 0 | 6 |
 | **Phase 3** | 跨 Bot 工单 + 多 CLI + 上云/加固 | 5 | 0 | 0 | 5 |
@@ -49,19 +49,19 @@
 
 > **准入门禁**：P0-01 ~ P0-04 全部 `[x]` 后开工。
 
-- [ ] **P1A-01** 初始化 Bun Monorepo 工作区（`packages/shared`、`packages/hub`、`packages/web`）
+- [x] **P1A-01** 初始化 Bun Monorepo 工作区（`packages/shared`、`packages/hub`、`packages/web`）
   - 依赖：P0-01 · DoD：typecheck/lint/test 命令可跑通
-- [ ] **P1A-02** 实现 SQLite 连接工厂、启动 `fts_probe` 自检、§9.1 v5.4 DDL 迁移与连接级 PRAGMA
+- [x] **P1A-02** 实现 SQLite 连接工厂、启动 `fts_probe` 自检、§9.1 v5.4 DDL 迁移与连接级 PRAGMA
   - 设计依据：§9.1 · 依赖：P1A-01 · DoD：所有新连接自动执行 `foreign_keys=ON`/`busy_timeout=5000`/`synchronous=NORMAL`
-- [ ] **P1A-03** 实现 `packages/shared`：类型、Zod schema、WS 事件、高置信密钥正则脱敏（放行 40/64 位 Hex SHA 与 UUID）、slug 清洗
+- [x] **P1A-03** 实现 `packages/shared`：类型、Zod schema、WS 事件、高置信密钥正则脱敏（放行 40/64 位 Hex SHA 与 UUID）、slug 清洗
   - 设计依据：§4.3、§5.1、§8.5.2 · 依赖：P1A-01 · DoD：单元测试覆盖 SHA/UUID 不被误打码与敏感前缀命中
-- [ ] **P1A-04** 实现 `ExecutorTransport` 接口与 `LocalTransport`（~150 行 `spawn` + `detached:true` + `kill(-pid)`）
+- [x] **P1A-04** 实现 `ExecutorTransport` 接口与 `LocalTransport`（~150 行 `spawn` + `detached:true` + `kill(-pid)`）
   - 设计依据：§2.4 · 依赖：P1A-01 · DoD：可并发起 3 条独立非 PTY stdio 管道，退出/强杀无孤儿进程
-- [ ] **P1A-05** 实现主力 CLI ACP Adapter、统一解析器与逻辑边界重组落 `messages`（同事务推进 `rev`）
+- [x] **P1A-05** 实现主力 CLI ACP Adapter、统一解析器与逻辑边界重组落 `messages`（同事务推进 `rev`）
   - 设计依据：§3.2 · 依赖：P0-03、P1A-02、P1A-04 · DoD：内存 delta 直推 WSS，逻辑边界脱敏落库，支持 `rev > last_seen_rev` 增量同步
-- [ ] **P1A-06** 实现 `mcp_sessions` nonce 签发/吊销、ScopeResolver 与内置 `nudge-mcp-bridge`
+- [x] **P1A-06** 实现 `mcp_sessions` nonce 签发/吊销、ScopeResolver 与内置 `nudge-mcp-bridge`
   - 设计依据：§2.3 S3、§9.2 · 依赖：P0-04、P1A-02 · DoD：续接换新 nonce 旧 token 立即失效，绝不信任模型传参身份
-- [ ] **P1A-07** 实现 HTTP MCP Server（派活组 5 工具）与 `BEGIN IMMEDIATE` 逐消息门禁（两档：`queued` + `redirect` 保护）
+- [x] **P1A-07** 实现 HTTP MCP Server（派活组 5 工具）与 `BEGIN IMMEDIATE` 逐消息门禁（两档：`queued` + `redirect` 保护）
   - 设计依据：§6.1.3、§9.2 · 依赖：P1A-05、P1A-06 · DoD：`redirect` 仅拒绝工具调用、绝不置 `absorbed_at`、绝不丢弃排队消息
 - [ ] **P1A-08** 实现 Worktrunk 封装与 `nudge-prepare`（4 步幂等 + `prep_step` 断点 + `WORKTRUNK_CONFIG_PATH` 隔离 + `_brain_ro` 初始化）
   - 设计依据：§5.1、§5.3 · 依赖：P0-02、P1A-02 · DoD：任意步失败可 `-f -D` 回滚并释放端口，`.nudge/` 已写入 `.git/info/exclude`
