@@ -24,3 +24,72 @@
     background: rgba(24, 24, 27, 0.82);
   }
 }
+
+@keyframes nudge-shimmer {
+  0% {
+    background-position: 200% center;
+  }
+  100% {
+    background-position: -200% center;
+  }
+}
+
+.activity-shimmer {
+  background: linear-gradient(
+    90deg,
+    rgb(113 113 122) 0%,
+    rgb(63 63 70) 35%,
+    rgb(161 161 170) 50%,
+    rgb(63 63 70) 65%,
+    rgb(113 113 122) 100%
+  );
+  background-size: 200% auto;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: nudge-shimmer 2.8s linear infinite;
+}
+
+@media (prefers-color-scheme: dark) {
+  .activity-shimmer {
+    background: linear-gradient(
+      90deg,
+      rgb(161 161 170) 0%,
+      rgb(244 244 245) 35%,
+      rgb(113 113 122) 50%,
+      rgb(244 244 245) 65%,
+      rgb(161 161 170) 100%
+    );
+    background-size: 200% auto;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+}
+
+@keyframes nudge-dot-wave {
+  0%, 80%, 100% {
+    transform: translateY(0) scale(0.85);
+    opacity: 0.45;
+  }
+  40% {
+    transform: translateY(-2.5px) scale(1);
+    opacity: 1;
+  }
+}
+
+.activity-dot {
+  animation: nudge-dot-wave 1.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .activity-shimmer {
+    animation: none;
+    color: inherit;
+    background: none;
+  }
+  .activity-dot {
+    animation: none;
+    opacity: 0.7;
+  }
+}

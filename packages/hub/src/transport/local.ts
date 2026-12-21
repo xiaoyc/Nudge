@@ -1,6 +1,7 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname } from "node:path";
+import { getSpawnPlatformOptions, killProcessTree, resolveSpawnCommand } from "../platform/index.ts";
 import type {
   ExecOptions,
   ExecResult,
@@ -32,7 +33,7 @@ function signalCodeToName(sig: number | NodeJS.Signals | null): string | null {
 
 /**
  * Phase 1~2 default ExecutorTransport (v5.4 §2.4):
- * Direct non-PTY stdio spawn with detached process group so kill(-pid) reaps child trees.
+ * Direct non-PTY stdio spawn with cross-platform spawn and process-tree reaping via platform/os.ts.
  */
 export class LocalTransport implements ExecutorTransport {
   private entries = new Map<string, LocalEntry>();
@@ -41,13 +42,14 @@ export class LocalTransport implements ExecutorTransport {
     const argv = spec.wrapper?.length ? [...spec.wrapper, ...spec.argv] : [...spec.argv];
     if (argv.length === 0) throw new Error("LocalTransport.spawn requires non-empty argv");
 
-    const proc = Bun.spawn(argv, {
+    const resolved = resolveSpawnCommand(argv, spec.env);
+    const proc = Bun.spawn(resolved.argv, {
       cwd: spec.cwd,
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
-      env: spec.env ? { ...process.env, ...spec.env } : process.env,
-      detached: true,
+      env: resolved.env,
+      ...getSpawnPlatformOptions(),
     });
 
     const runtimeId = `local:${proc.pid}`;
@@ -132,49 +134,25 @@ export class LocalTransport implements ExecutorTransport {
   async kill(h: RuntimeHandle, signal: NodeJS.Signals = "SIGTERM"): Promise<void> {
     const entry = this.entries.get(h.runtimeId);
     if (!entry || entry.exited) return;
-
-    const killGroup = (sig: NodeJS.Signals) => {
-      try {
-        process.kill(-h.pid, sig);
-      } catch {
-        try {
-          entry.proc.kill(sig);
-        } catch {
-          // already exited
-        }
-      }
-    };
-
-    killGroup(signal);
-    const waitResult = await Promise.race([
-      entry.proc.exited.then(() => "exited" as const),
-      Bun.sleep(1500).then(() => "timeout" as const),
-    ]);
-    if (waitResult === "timeout" && !entry.exited) {
-      killGroup("SIGKILL");
-      await Promise.race([entry.proc.exited, Bun.sleep(1500)]);
-    }
+    await killProcessTree(h.pid, entry.proc, signal);
   }
 
   async exec(_machine: string, argv: string[], opts?: ExecOptions): Promise<ExecResult> {
     // Always close stdin (Phase 0 wt v0.85.1 rule: prevent interactive LLM prompts)
-    const proc = Bun.spawn(argv, {
+    const resolved = resolveSpawnCommand(argv, opts?.env);
+    const proc = Bun.spawn(resolved.argv, {
       cwd: opts?.cwd,
-      env: opts?.env ? { ...process.env, ...opts.env } : process.env,
+      env: resolved.env,
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
-      detached: true,
+      ...getSpawnPlatformOptions(),
     });
 
     let timer: ReturnType<typeof setTimeout> | undefined;
     if (opts?.timeoutMs && opts.timeoutMs > 0) {
       timer = setTimeout(() => {
-        try {
-          process.kill(-proc.pid, "SIGKILL");
-        } catch {
-          proc.kill("SIGKILL");
-        }
+        void killProcessTree(proc.pid, proc, "SIGKILL");
       }, opts.timeoutMs);
     }
 

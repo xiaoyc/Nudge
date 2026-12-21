@@ -130,8 +130,18 @@ export function upsertMemoryDoc(
 export function listScopedMemoryDocs(
   db: Database,
   botId: string,
-  projectId: string
+  projectId: string | null
 ): MemoryDocRow[] {
+  if (projectId === null) {
+    return db
+      .query(
+        `SELECT * FROM memory_docs
+         WHERE scope = 'shared'
+            OR (scope = 'global' AND bot_id = ?)
+         ORDER BY scope ASC, rel_path ASC`
+      )
+      .all(botId) as MemoryDocRow[];
+  }
   return db
     .query(
       `SELECT * FROM memory_docs

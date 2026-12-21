@@ -3,16 +3,18 @@ import type { Database } from "bun:sqlite";
 
 export interface McpScope {
   nonce: string;
-  instanceId: string;
+  sessionId: string;
+  instanceId: string | null;
   botId: string;
-  projectId: string;
-  brainChannelId: string;
-  workerCli: string;
+  projectId: string | null;
+  channelId: string;
+  sessionProviderId: string;
+  sessionModel: string | null;
   role: "brain";
 }
 
 export interface IssueTokenInput {
-  instanceId: string;
+  sessionId: string;
   runtimeId?: string | null;
   role?: "brain";
 }
@@ -39,9 +41,9 @@ export class ScopeResolver {
     const now = Date.now();
     this.db
       .query(
-        "INSERT INTO mcp_sessions (nonce, instance_id, role, runtime_id, issued_at, revoked_at) VALUES (?, ?, ?, ?, ?, NULL)"
+        "INSERT INTO mcp_sessions (nonce, session_id, role, runtime_id, issued_at, revoked_at) VALUES (?, ?, ?, ?, ?, NULL)"
       )
-      .run(nonce, input.instanceId, input.role ?? "brain", input.runtimeId ?? null, now);
+      .run(nonce, input.sessionId, input.role ?? "brain", input.runtimeId ?? null, now);
     const sig = this.sign(nonce);
     return { token: `${nonce}.${sig}`, nonce };
   }
@@ -52,10 +54,10 @@ export class ScopeResolver {
       .run(Date.now(), nonce);
   }
 
-  revokeInstanceTokens(instanceId: string): void {
+  revokeSessionTokens(sessionId: string): void {
     this.db
-      .query("UPDATE mcp_sessions SET revoked_at = ? WHERE instance_id = ? AND revoked_at IS NULL")
-      .run(Date.now(), instanceId);
+      .query("UPDATE mcp_sessions SET revoked_at = ? WHERE session_id = ? AND revoked_at IS NULL")
+      .run(Date.now(), sessionId);
   }
 
   revokeAllTokens(): void {
@@ -87,21 +89,25 @@ export class ScopeResolver {
 
     const row = this.db
       .query(
-        `SELECT s.nonce, s.instance_id, s.role, s.revoked_at,
-                i.bot_id, i.project_id, i.brain_channel_id, i.worker_cli
-         FROM mcp_sessions s
-         JOIN bot_instances i ON i.instance_id = s.instance_id
-         WHERE s.nonce = ?`
+        `SELECT m.nonce, m.session_id, m.role, m.revoked_at,
+                s.bot_id, s.project_id, s.instance_id, s.channel_id,
+                s.provider_id AS session_provider_id,
+                s.model AS session_model
+         FROM mcp_sessions m
+         JOIN sessions s ON s.session_id = m.session_id
+         WHERE m.nonce = ?`
       )
       .get(nonce) as {
       nonce: string;
-      instance_id: string;
+      session_id: string;
       role: "brain";
       revoked_at: number | null;
+      instance_id: string | null;
+      channel_id: string;
       bot_id: string;
-      project_id: string;
-      brain_channel_id: string;
-      worker_cli: string;
+      project_id: string | null;
+      session_provider_id: string;
+      session_model: string | null;
     } | null;
 
     if (!row || row.revoked_at !== null) {
@@ -110,11 +116,13 @@ export class ScopeResolver {
 
     return {
       nonce: row.nonce,
+      sessionId: row.session_id,
       instanceId: row.instance_id,
       botId: row.bot_id,
       projectId: row.project_id,
-      brainChannelId: row.brain_channel_id,
-      workerCli: row.worker_cli,
+      channelId: row.channel_id,
+      sessionProviderId: row.session_provider_id,
+      sessionModel: row.session_model,
       role: row.role,
     };
   }

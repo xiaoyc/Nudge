@@ -3,7 +3,7 @@ import type { McpScope } from "./auth.ts";
 
 export interface GateRejection {
   allowed: false;
-  reason: "blocked_on_ticket" | "redirect_pending" | "steer_absorbed";
+  reason: "ticket_blocked" | "redirect_pending" | "steer_absorbed";
   errorText: string;
   absorbedIds: number[];
 }
@@ -17,13 +17,12 @@ export type GateResult = GatePass | GateRejection;
 const MAX_STEER_ERROR_CHARS = 8000;
 
 /**
- * §6.1.3 Write-tool gate — MUST be executed inside the same BEGIN IMMEDIATE transaction
- * as the write tool DB mutation to serialize parallel tool calls from the same turn.
+ * Write-tool gate bound to `scope.channelId` (per-session isolation).
+ * Executes inside the same BEGIN IMMEDIATE transaction as the write tool mutation.
  *
- * Critical v5.3/v5.4 invariant:
- * - 'redirect' messages ONLY reject the tool call. They MUST NOT be marked absorbed_at
- *   or dropped from the delivery queue so the interrupt prompt enters the next turn intact.
- * - 'steer' messages reject with full original human text AND atomically set absorbed_at.
+ * - 'ticket_blocked' on bot_instances prevents new writes while blocked on a cross-bot ticket.
+ * - 'redirect' messages reject ONLY (never marked absorbed_at).
+ * - 'steer' messages reject with verbatim human text AND atomically set absorbed_at.
  * - 'queued' messages never trigger the gate.
  */
 export function checkWriteGateInTx(
@@ -31,26 +30,28 @@ export function checkWriteGateInTx(
   scope: McpScope,
   onSteerAbsorbed?: (absorbedIds: number[]) => void
 ): GateResult {
-  const inst = db
-    .query("SELECT status FROM bot_instances WHERE instance_id = ?")
-    .get(scope.instanceId) as { status: string } | null;
+  if (scope.instanceId !== null) {
+    const inst = db
+      .query("SELECT ticket_blocked FROM bot_instances WHERE instance_id = ?")
+      .get(scope.instanceId) as { ticket_blocked: number } | null;
 
-  if (!inst) {
-    return {
-      allowed: false,
-      reason: "blocked_on_ticket",
-      errorText: "Instance not found.",
-      absorbedIds: [],
-    };
-  }
+    if (!inst) {
+      return {
+        allowed: false,
+        reason: "ticket_blocked",
+        errorText: "Instance not found.",
+        absorbedIds: [],
+      };
+    }
 
-  if (inst.status === "blocked_on_ticket") {
-    return {
-      allowed: false,
-      reason: "blocked_on_ticket",
-      errorText: "当前实例处于 blocked_on_ticket 挂起状态，请等待工单完成后再发起新的写操作。",
-      absorbedIds: [],
-    };
+    if (inst.ticket_blocked === 1) {
+      return {
+        allowed: false,
+        reason: "ticket_blocked",
+        errorText: "当前实例处于阻塞工单挂起状态（ticket_blocked），请等待工单完成后再发起新的写操作。",
+        absorbedIds: [],
+      };
+    }
   }
 
   // Priority 1: redirect — reject ONLY, never mark absorbed_at!
@@ -60,7 +61,7 @@ export function checkWriteGateInTx(
        WHERE channel_id = ? AND sender_role = 'human' AND delivery = 'redirect' AND absorbed_at IS NULL
        ORDER BY seq ASC`
     )
-    .all(scope.brainChannelId) as Array<{ id: number }>;
+    .all(scope.channelId) as Array<{ id: number }>;
 
   if (redirects.length > 0) {
     return {
@@ -78,7 +79,7 @@ export function checkWriteGateInTx(
        WHERE channel_id = ? AND sender_role = 'human' AND delivery = 'steer' AND absorbed_at IS NULL
        ORDER BY seq ASC`
     )
-    .all(scope.brainChannelId) as Array<{ id: number; content: string }>;
+    .all(scope.channelId) as Array<{ id: number; content: string }>;
 
   if (steers.length > 0) {
     const now = Date.now();

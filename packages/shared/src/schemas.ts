@@ -20,7 +20,8 @@ export const TaskStatusSchema = z.enum([
 export const DelegateTaskInputSchema = z.object({
   slug: z.string().min(1).max(80).transform(sanitizeSlug),
   brief: z.string().min(1).max(32_000),
-  cli: z.string().min(1).max(120).optional(),
+  provider_id: z.string().min(1).max(120).optional(),
+  model: z.string().min(1).max(160).optional(),
   skills: z.array(z.string().min(1).max(120)).max(20).optional(),
 });
 

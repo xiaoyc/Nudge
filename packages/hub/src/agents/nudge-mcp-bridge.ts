@@ -1,5 +1,5 @@
-// Nudge zero-disk stdio->HTTP MCP bridge (~25 lines)
-// Env: NUDGE_MCP_URL, NUDGE_MCP_TOKEN (injected via ACP mcpServers[0].env)
+// Nudge zero-disk stdio -> HTTP MCP bridge
+// Env: NUDGE_MCP_URL, NUDGE_MCP_TOKEN (injected via process env, never written to disk)
 const url = process.env.NUDGE_MCP_URL;
 const token = process.env.NUDGE_MCP_TOKEN;
 if (!url || !token) {

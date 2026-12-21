@@ -6,41 +6,75 @@ PRAGMA busy_timeout = 5000;   -- 连接级生效
 -- 1. 执行节点
 CREATE TABLE machines (
     machine_id    TEXT PRIMARY KEY,
-    transport     TEXT NOT NULL DEFAULT 'local' CHECK (transport IN ('local', 'hc', 'ssh')), -- v5.4〔V54-1〕：Phase 1~2 默认 local，Phase 3 上云按需切换 hc/ssh
+    transport     TEXT NOT NULL DEFAULT 'local' CHECK (transport IN ('local', 'hc', 'ssh')),
     status        TEXT NOT NULL CHECK (status IN ('online', 'offline')),
-    max_slots     INTEGER NOT NULL DEFAULT 3,      -- Worker 并发槽位，认领时同事务校验（口径见 §6.1）
-    max_brains    INTEGER NOT NULL DEFAULT 4,      -- v5.1〔N11〕：大脑进程单独计数
-    capabilities  TEXT NOT NULL,                   -- JSON: CLI 能力（steer/followup/cancel/mcpCapabilities.http/loadSession/appendSystemPrompt/skill 屏蔽/权限回调覆盖面）
+    max_slots     INTEGER NOT NULL DEFAULT 3,      -- Worker 并发槽位，认领时同事务校验
+    max_brains    INTEGER NOT NULL DEFAULT 4,      -- Brain 会话并发参考上限
+    capabilities  TEXT NOT NULL,                   -- JSON: 执行节点能力
     last_seen_at  INTEGER NOT NULL
 );
 
--- 2. 项目、角色
-CREATE TABLE projects (                            -- v5.1〔N1〕：仓库级属性上移；v5.3〔V53-4、V53-16〕：去掉 _integration worktree，补 config_json
+-- 2. 全局 Provider 引擎池（无虚构额度指标，仅存真实探活状态）
+CREATE TABLE providers (
+    provider_id     TEXT PRIMARY KEY,
+    kind            TEXT NOT NULL CHECK (kind IN ('acp', 'codex', 'claude', 'pi')),
+    display_name    TEXT NOT NULL,
+    binary_path     TEXT NOT NULL,
+    args_json       TEXT NOT NULL DEFAULT '[]',
+    default_model   TEXT,
+    enabled         INTEGER NOT NULL DEFAULT 1,
+    probe_status    TEXT NOT NULL DEFAULT 'unknown' CHECK (probe_status IN ('unknown', 'ready', 'missing', 'error')),
+    probe_version   TEXT,
+    probe_error     TEXT,
+    models_json     TEXT NOT NULL DEFAULT '[]',
+    probed_at       INTEGER,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
+
+-- 3. 项目与角色
+CREATE TABLE projects (
     project_id               TEXT PRIMARY KEY,
     display_name             TEXT NOT NULL,
     machine_id               TEXT NOT NULL REFERENCES machines(machine_id),
     repo_path                TEXT NOT NULL,
-    base_branch              TEXT NOT NULL DEFAULT 'origin/main',  -- 上游基线（支持纯本地 'main' 或远程跟踪 'origin/main'）
-    integration_branch       TEXT NOT NULL,                        -- 本地集成分支，同项目所有实例共享（由 wt merge 快进）
-    brain_worktree_path      TEXT,                                 -- _brain_ro，detached HEAD，同项目共享、只读（项目注册时创建、启动对账自愈）
-    integration_tip_sha      TEXT,                                 -- Hub 认可的集成分支 tip（§6.3 崩溃恢复核心锚点；§12 开启后兼作防篡改校验）
+    base_branch              TEXT NOT NULL DEFAULT 'origin/main',
+    integration_branch       TEXT NOT NULL,
+    brain_worktree_path      TEXT,
+    integration_tip_sha      TEXT,
     last_promoted_sha        TEXT,
-    merge_lock_task_id       TEXT,                                 -- 项目级合并锁：UPDATE ... WHERE merge_lock_task_id IS NULL
-    integration_alert        TEXT,                                 -- 对账异常 / sync_upstream 冲突 / §12 防篡改告警（非空进 Inbox，处理完置 NULL）
+    merge_lock_task_id       TEXT,
+    integration_alert        TEXT,
     integration_alert_at     INTEGER,
-    config_json              TEXT NOT NULL DEFAULT '{}',           -- v5.3〔V53-16〕：.config/wt.toml 之外的 ADE 补充配置（死循环阈值、自动 commit 策略等）
+    config_json              TEXT NOT NULL DEFAULT '{}',
     created_at               INTEGER NOT NULL,
     UNIQUE (machine_id, repo_path),
-    CHECK (integration_alert IS NULL OR integration_alert_at IS NOT NULL) -- v5.4〔V54-12〕：防漏填时间戳生成 proj@0 被 inbox_acks 永久屏蔽
+    CHECK (integration_alert IS NULL OR integration_alert_at IS NOT NULL)
 );
 
 CREATE TABLE bot_profiles (                        -- 角色设定唯一来源：memory_docs(kind='bot_card')
-    bot_id        TEXT PRIMARY KEY,
-    display_name  TEXT NOT NULL,
-    created_at    INTEGER NOT NULL
+    bot_id              TEXT PRIMARY KEY,
+    display_name        TEXT NOT NULL,
+    role_title          TEXT NOT NULL DEFAULT '',
+    bio                 TEXT NOT NULL DEFAULT '',
+    avatar_color        TEXT NOT NULL DEFAULT '#18181b',
+    default_provider_id TEXT REFERENCES providers(provider_id) ON DELETE SET NULL,
+    default_model       TEXT,
+    created_at          INTEGER NOT NULL
 );
 
--- 3. 通道、Bot 项目实例、回合、消息
+-- 4. BotInstance 彻底瘦身：仅保留 Bot × Project 隔离锚点与工单挂起态
+CREATE TABLE bot_instances (
+    instance_id    TEXT PRIMARY KEY,
+    bot_id         TEXT NOT NULL REFERENCES bot_profiles(bot_id) ON DELETE CASCADE,
+    project_id     TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    display_name   TEXT NOT NULL,
+    ticket_blocked INTEGER NOT NULL DEFAULT 0,
+    created_at     INTEGER NOT NULL,
+    UNIQUE (bot_id, project_id)
+);
+
+-- 5. 通道、多会话（一等公民）、跨 Provider 线程映射、回合、消息
 CREATE TABLE channels (
     channel_id    TEXT PRIMARY KEY,
     type          TEXT NOT NULL CHECK (type IN ('brain_chat', 'task_chat', 'ticket', 'group')),
@@ -49,22 +83,47 @@ CREATE TABLE channels (
     created_at    INTEGER NOT NULL
 );
 
-CREATE TABLE bot_instances (
-    instance_id              TEXT PRIMARY KEY,
-    bot_id                   TEXT NOT NULL REFERENCES bot_profiles(bot_id) ON DELETE CASCADE,
-    project_id               TEXT NOT NULL REFERENCES projects(project_id),
-    display_name             TEXT NOT NULL,
-    brain_cli                TEXT NOT NULL,                            -- 仓库/分支/机器一律从 projects 读取〔N1〕
-    worker_cli               TEXT NOT NULL,
-    brain_channel_id         TEXT NOT NULL REFERENCES channels(channel_id),
-    brain_runtime_id         TEXT,                                     -- HcTransport: hc stream 句柄/门牌号；LocalTransport: 'local:<pid>'
-    brain_cli_session_id     TEXT,
-    brain_prefix_hash        TEXT,                                     -- 当前会话冻结前缀的 hash
-    brain_applied_state      TEXT,                                     -- v5.1〔N7〕：JSON，已通告到大脑的记忆/Skill 版本（end_turn 后更新）
-    brain_session_started_at INTEGER,
-    status                   TEXT NOT NULL DEFAULT 'idle' CHECK (status IN ('idle', 'busy', 'blocked_on_ticket')),
-    created_at               INTEGER NOT NULL,
-    UNIQUE (bot_id, project_id)
+CREATE TABLE sessions (
+    session_id          TEXT PRIMARY KEY,
+    bot_id              TEXT NOT NULL REFERENCES bot_profiles(bot_id) ON DELETE CASCADE,
+    project_id          TEXT REFERENCES projects(project_id) ON DELETE CASCADE,
+    instance_id         TEXT REFERENCES bot_instances(instance_id) ON DELETE CASCADE,
+    channel_id          TEXT NOT NULL UNIQUE REFERENCES channels(channel_id),
+    kind                TEXT NOT NULL CHECK (kind IN ('home', 'chat')),
+    title               TEXT NOT NULL,
+    provider_id         TEXT NOT NULL REFERENCES providers(provider_id),
+    model               TEXT,
+    staged_provider_id  TEXT REFERENCES providers(provider_id),
+    staged_model        TEXT,
+    runtime_id          TEXT,
+    branch_name         TEXT,
+    worktree_path       TEXT,
+    base_sha            TEXT,
+    head_sha            TEXT,
+    status              TEXT NOT NULL DEFAULT 'idle' CHECK (status IN ('idle', 'busy')),
+    prefix_hash         TEXT,
+    applied_state       TEXT,
+    session_started_at  INTEGER,
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL,
+    CHECK (
+        (project_id IS NULL     AND instance_id IS NULL) OR
+        (project_id IS NOT NULL AND instance_id IS NOT NULL)
+    )
+);
+CREATE UNIQUE INDEX ux_sessions_home_instance ON sessions(instance_id) WHERE kind = 'home' AND instance_id IS NOT NULL;
+CREATE UNIQUE INDEX ux_sessions_home_global   ON sessions(bot_id)      WHERE kind = 'home' AND instance_id IS NULL;
+CREATE INDEX ix_sessions_bot      ON sessions(bot_id, updated_at DESC);
+CREATE INDEX ix_sessions_project  ON sessions(project_id, updated_at DESC);
+CREATE INDEX ix_sessions_instance ON sessions(instance_id, updated_at DESC);
+
+CREATE TABLE session_provider_threads (
+    session_id       TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    provider_id      TEXT NOT NULL REFERENCES providers(provider_id) ON DELETE CASCADE,
+    thread_ref       TEXT NOT NULL,
+    last_synced_seq  INTEGER NOT NULL DEFAULT 0,
+    updated_at       INTEGER NOT NULL,
+    PRIMARY KEY (session_id, provider_id)
 );
 
 CREATE TABLE turns (
@@ -75,20 +134,20 @@ CREATE TABLE turns (
     ended_at      INTEGER
 );
 
-CREATE TABLE messages (                            -- 逻辑边界重组脱敏落库（v5.3 取消逐 chunk 落库 acp_events〔V53-11、V53-12〕）
+CREATE TABLE messages (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     channel_id    TEXT NOT NULL REFERENCES channels(channel_id) ON DELETE CASCADE,
-    seq           INTEGER NOT NULL,                -- 通道内单调，BEGIN IMMEDIATE 事务内分配
-    rev           INTEGER NOT NULL,                -- v5.3〔V53-12〕：每次插入或 tool_call upsert 均递增，供移动端断线增量同步
-    turn_id       TEXT REFERENCES turns(turn_id) ON DELETE SET NULL, -- v5.4〔V54-12〕：防止删 turn 时触发外键阻断
+    seq           INTEGER NOT NULL,
+    rev           INTEGER NOT NULL,
+    turn_id       TEXT REFERENCES turns(turn_id) ON DELETE SET NULL,
     kind          TEXT NOT NULL DEFAULT 'text' CHECK (kind IN ('text', 'thought', 'tool_call', 'plan', 'diff', 'permission', 'system')),
-    tool_call_id  TEXT,                            -- kind='tool_call' 时按此 upsert（须带 WHERE tool_call_id IS NOT NULL 谓词）并推进 rev
+    tool_call_id  TEXT,
     sender_role   TEXT NOT NULL CHECK (sender_role IN ('human', 'brain', 'worker', 'system')),
     sender_id     TEXT NOT NULL,
-    content       TEXT NOT NULL,                   -- 内存重组并脱敏后入库
-    meta          TEXT,                            -- JSON：工具参数/结果摘要、diff 引用等
+    content       TEXT NOT NULL,
+    meta          TEXT,
     delivery      TEXT NOT NULL DEFAULT 'n/a' CHECK (delivery IN ('steer', 'queued', 'redirect', 'n/a')),
-    absorbed_at   INTEGER,                         -- 模型已"看到"该人类消息的时间（门禁依据）
+    absorbed_at   INTEGER,
     created_at    INTEGER NOT NULL,
     UNIQUE (channel_id, seq)
 );
@@ -103,53 +162,57 @@ CREATE TABLE read_cursors (
     PRIMARY KEY (channel_id, reader_id)
 );
 
--- 5. 子任务（Subagent 前台登记表）
+-- 6. 子任务（Subagent 13 状态机，SSOT）
 CREATE TABLE tasks (
     task_id               TEXT PRIMARY KEY,
     instance_id           TEXT NOT NULL REFERENCES bot_instances(instance_id) ON DELETE CASCADE,
+    origin_session_id     TEXT REFERENCES sessions(session_id) ON DELETE SET NULL,
     channel_id            TEXT NOT NULL REFERENCES channels(channel_id),
-    machine_id            TEXT NOT NULL REFERENCES machines(machine_id),  -- 冗余自 projects.machine_id，用于端口唯一索引
+    machine_id            TEXT NOT NULL REFERENCES machines(machine_id),
+    provider_id           TEXT REFERENCES providers(provider_id) ON DELETE SET NULL,
+    model                 TEXT,
     slug                  TEXT NOT NULL CHECK (slug GLOB '[a-z0-9]*' AND slug NOT GLOB '*[^a-z0-9-]*' AND length(slug) <= 40),
-    branch_name           TEXT NOT NULL UNIQUE,        -- 'task/<task_id>-<slug>'，task_id 前缀已保证物理唯一
+    branch_name           TEXT NOT NULL UNIQUE,
     worktree_path         TEXT,
-    base_sha              TEXT,                        -- 切出时集成分支 tip，Diff 的稳定锚点；任何 rebase 后同步更新
+    base_sha              TEXT,
     head_sha              TEXT,
-    merged_sha            TEXT,                        -- v5.1〔N5〕：合并产生的集成分支提交，对账依据
-    attempt               INTEGER NOT NULL DEFAULT 1,  -- v5.1：failed → queued 重试计数
+    merged_sha            TEXT,
+    attempt               INTEGER NOT NULL DEFAULT 1,
     port_offset           INTEGER,
-    resources_released_at INTEGER,                     -- v5.1〔N6〕：wt remove 成功后写位，端口唯一性以此为准
-    runtime_id            TEXT,                        -- NULL 表示 Worker 进程当前未运行（如 waiting_review 或休眠的 human_active）
+    resources_released_at INTEGER,
+    runtime_id            TEXT,
     cli_session_id        TEXT,
     human_intervened      INTEGER NOT NULL DEFAULT 0,
-    resume_mode           TEXT NOT NULL DEFAULT 'prepare' CHECK (resume_mode IN ('prepare', 'resume')), -- v5.3〔V53-8〕：queued 被认领后走新建还是续接
-    pending_prompt        TEXT,                        -- v5.3〔V53-8〕：槽满排队时暂存的退回批注或解冲突指令
+    resume_mode           TEXT NOT NULL DEFAULT 'prepare' CHECK (resume_mode IN ('prepare', 'resume')),
+    pending_prompt        TEXT,
     status                TEXT NOT NULL CHECK (status IN (
                               'queued', 'preparing', 'running', 'paused_offline', 'paused_guardrail',
                               'human_active', 'waiting_review', 'merging', 'merge_conflict',
                               'merged', 'cancelling', 'cancelled', 'failed'
                           )),
-    prep_step             INTEGER NOT NULL DEFAULT 0,  -- nudge-prepare 断点
+    prep_step             INTEGER NOT NULL DEFAULT 0,
     brief                 TEXT NOT NULL,
     diff_summary          TEXT,
-    checks_result         TEXT,                        -- JSON：测试/lint 结果
+    checks_result         TEXT,
     error_message         TEXT,
-    tool_call_count       INTEGER NOT NULL DEFAULT 0,  -- v5.3〔V53-16〕/v5.4〔V54-10〕：仅新 tool_call_id 首次 INSERT 时 +1；返工/续接清零
-    stall_alert_at        INTEGER,                     -- v5.4〔V54-5〕：watchdog 静默卡死告警时间（恢复活动时置 NULL）
-    last_activity_at      INTEGER,                     -- watchdog（静默卡死检测）
-    status_changed_at     INTEGER NOT NULL,            -- Inbox 的 waiting_since
+    tool_call_count       INTEGER NOT NULL DEFAULT 0,
+    stall_alert_at        INTEGER,
+    last_activity_at      INTEGER,
+    status_changed_at     INTEGER NOT NULL,
     created_at            INTEGER NOT NULL,
     updated_at            INTEGER NOT NULL
 );
 CREATE INDEX ix_tasks_instance_status ON tasks(instance_id, status);
+CREATE INDEX ix_tasks_origin_session ON tasks(origin_session_id);
 CREATE UNIQUE INDEX ux_tasks_active_port ON tasks(machine_id, port_offset)
     WHERE port_offset IS NOT NULL AND resources_released_at IS NULL;
 
--- 6. 跨 Bot 工单
+-- 7. 跨 Bot 异步协作工单（含 DFS 死锁环检测）
 CREATE TABLE tickets (
     ticket_id         TEXT PRIMARY KEY,
     channel_id        TEXT NOT NULL REFERENCES channels(channel_id),
-    from_instance_id  TEXT NOT NULL REFERENCES bot_instances(instance_id) ON DELETE CASCADE, -- v5.4〔V54-12〕：补齐级联
-    to_instance_id    TEXT NOT NULL REFERENCES bot_instances(instance_id) ON DELETE CASCADE, -- v5.4〔V54-12〕：补齐级联
+    from_instance_id  TEXT NOT NULL REFERENCES bot_instances(instance_id) ON DELETE CASCADE,
+    to_instance_id    TEXT NOT NULL REFERENCES bot_instances(instance_id) ON DELETE CASCADE,
     blocking          INTEGER NOT NULL DEFAULT 1,
     title             TEXT NOT NULL,
     details           TEXT NOT NULL,
@@ -161,15 +224,15 @@ CREATE TABLE tickets (
     CHECK (from_instance_id <> to_instance_id)
 );
 
--- 7. 极简可靠作业队列 + 大脑唤醒收件箱〔V53-1、V54-4、V54-7〕
+-- 8. 可靠作业队列 + 精确路由大脑收件箱
 CREATE TABLE outbox_events (
     event_id          INTEGER PRIMARY KEY AUTOINCREMENT,
     idempotency_key   TEXT NOT NULL UNIQUE,
-    target_machine_id TEXT,                        -- 仅多机扩展使用
+    target_machine_id TEXT,
     event_type        TEXT NOT NULL CHECK (event_type IN ('spawn_task', 'resolve_ticket', 'cancel_turn', 'deliver_message', 'teardown_task')),
-    payload           TEXT NOT NULL,               -- JSON（cancel_turn 必含 turn_id）
+    payload           TEXT NOT NULL,
     status            TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'in_flight', 'paused_offline', 'delivered', 'failed')),
-    lease_until       INTEGER,                     -- in_flight 租约，过期视为消费者崩溃
+    lease_until       INTEGER,
     retry_count       INTEGER NOT NULL DEFAULT 0,
     next_retry_at     INTEGER NOT NULL DEFAULT 0,
     last_error        TEXT,
@@ -178,49 +241,53 @@ CREATE TABLE outbox_events (
 );
 CREATE INDEX ix_outbox_pending ON outbox_events(status, next_retry_at) WHERE status IN ('pending', 'in_flight');
 
-CREATE TABLE brain_inbox_events (                  -- v5.3〔V53-1〕/v5.4〔V54-3〕：精确快照消费，严禁按 instance_id 全表置位
+CREATE TABLE brain_inbox_events (
     id                INTEGER PRIMARY KEY AUTOINCREMENT,
     instance_id       TEXT NOT NULL REFERENCES bot_instances(instance_id) ON DELETE CASCADE,
+    target_session_id TEXT REFERENCES sessions(session_id) ON DELETE SET NULL,
     idempotency_key   TEXT NOT NULL UNIQUE,
     event_type        TEXT NOT NULL CHECK (event_type IN (
                           'task_merged', 'task_failed', 'task_cancelled',
                           'ticket_assigned', 'ticket_resolved', 'ticket_cancelled', 'ticket_timed_out'
                       )),
-    urgent            INTEGER NOT NULL DEFAULT 0,  -- 1 = 工单事件零去抖；0 = 完工事件 5~10s 去抖合并
-    payload           TEXT NOT NULL,               -- JSON
-    claimed_turn_id   TEXT REFERENCES turns(turn_id) ON DELETE SET NULL, -- v5.4〔V54-3〕：绑定投递本次快照的回合 ID
+    urgent            INTEGER NOT NULL DEFAULT 0,
+    payload           TEXT NOT NULL,
+    claimed_turn_id   TEXT REFERENCES turns(turn_id) ON DELETE SET NULL,
+    attempts          INTEGER NOT NULL DEFAULT 0,
+    last_error        TEXT,
     created_at        INTEGER NOT NULL,
-    consumed_at       INTEGER                      -- 仅对本次投递的精确 id 列表在正常 end_turn 时置位
+    consumed_at       INTEGER
 );
-CREATE INDEX ix_brain_inbox_pending ON brain_inbox_events(instance_id, created_at) WHERE consumed_at IS NULL;
+CREATE INDEX ix_brain_inbox_pending ON brain_inbox_events(instance_id, target_session_id, created_at) WHERE consumed_at IS NULL;
 
--- 8. Worker 权限请求
+-- 9. Worker 权限请求
 CREATE TABLE permission_requests (
     request_id    TEXT PRIMARY KEY,
     channel_id    TEXT NOT NULL REFERENCES channels(channel_id),
-    task_id       TEXT REFERENCES tasks(task_id) ON DELETE CASCADE,                 -- v5.4〔V54-12〕：补齐级联
-    instance_id   TEXT NOT NULL REFERENCES bot_instances(instance_id) ON DELETE CASCADE, -- v5.4〔V54-12〕：补齐级联
+    task_id       TEXT REFERENCES tasks(task_id) ON DELETE CASCADE,
+    instance_id   TEXT NOT NULL REFERENCES bot_instances(instance_id) ON DELETE CASCADE,
     tool_name     TEXT NOT NULL,
-    detail        TEXT NOT NULL,                   -- JSON
+    detail        TEXT NOT NULL,
     status        TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'denied', 'expired')),
-    expires_at    INTEGER,                         -- 超时自动 expired 并按拒绝回复 ACP（Hub 重启对账亦全部置 expired）
+    expires_at    INTEGER,
     created_at    INTEGER NOT NULL,
     decided_at    INTEGER
 );
 
--- 9. MCP 会话（nonce 登记与吊销）与审计
+-- 10. MCP 会话原生绑定 session_id（彻底根除多会话互踢）与审计日志
 CREATE TABLE mcp_sessions (
-    nonce         TEXT PRIMARY KEY,
-    instance_id   TEXT NOT NULL REFERENCES bot_instances(instance_id) ON DELETE CASCADE,
-    role          TEXT NOT NULL CHECK (role IN ('brain')),
-    runtime_id    TEXT,
-    issued_at     INTEGER NOT NULL,
-    revoked_at    INTEGER                          -- 进程退出/续接/Hub 重启对账时置位
+    nonce       TEXT PRIMARY KEY,
+    session_id  TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    role        TEXT NOT NULL CHECK (role IN ('brain')),
+    runtime_id  TEXT,
+    issued_at   INTEGER NOT NULL,
+    revoked_at  INTEGER
 );
+CREATE INDEX ix_mcp_sessions_active ON mcp_sessions(session_id) WHERE revoked_at IS NULL;
 
 CREATE TABLE audit_log (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    actor         TEXT NOT NULL,                   -- 'human:<user_or_passkey_id>' / 'brain:<instance_id>' / 'hub'
+    actor         TEXT NOT NULL,
     action        TEXT NOT NULL,
     ref_type      TEXT,
     ref_id        TEXT,
@@ -228,7 +295,7 @@ CREATE TABLE audit_log (
     created_at    INTEGER NOT NULL
 );
 
--- 10. Skill 市场
+-- 11. Skill 市场
 CREATE TABLE skills (
     skill_id      TEXT NOT NULL,
     version       TEXT NOT NULL,
@@ -236,7 +303,7 @@ CREATE TABLE skills (
     description   TEXT NOT NULL,
     source_type   TEXT NOT NULL CHECK (source_type IN ('local', 'git')),
     source_url    TEXT,
-    content_hash  TEXT NOT NULL,                   -- 导入时立即计算并锁定；审核展示的即此 hash 对应内容
+    content_hash  TEXT NOT NULL,
     status        TEXT NOT NULL DEFAULT 'pending_review' CHECK (status IN ('pending_review', 'approved', 'disabled')),
     created_at    INTEGER NOT NULL,
     PRIMARY KEY (skill_id, version)
@@ -261,9 +328,9 @@ CREATE TABLE instance_skills (
     FOREIGN KEY (skill_id, skill_version) REFERENCES skills(skill_id, version)
 );
 
--- 11. 记忆 SSOT
+-- 12. 记忆 SSOT
 CREATE TABLE memory_docs (
-    id            INTEGER PRIMARY KEY,             -- 显式整数主键，避免 VACUUM 重排 rowid 导致 FTS5 外部内容索引错位
+    id            INTEGER PRIMARY KEY,
     doc_id        TEXT NOT NULL UNIQUE,
     bot_id        TEXT REFERENCES bot_profiles(bot_id) ON DELETE CASCADE,
     scope         TEXT NOT NULL CHECK (scope IN ('shared', 'global', 'project')),
@@ -273,7 +340,7 @@ CREATE TABLE memory_docs (
     title         TEXT NOT NULL DEFAULT '',
     summary       TEXT NOT NULL DEFAULT '',
     status        TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'sleeping')),
-    version       INTEGER NOT NULL DEFAULT 1,      -- v5.3〔V53-9〕：显式版本号，供提案批准乐观并发校验
+    version       INTEGER NOT NULL DEFAULT 1,
     content       TEXT NOT NULL,
     byte_size     INTEGER NOT NULL,
     updated_at    INTEGER NOT NULL,
@@ -285,7 +352,7 @@ CREATE TABLE memory_docs (
 );
 CREATE UNIQUE INDEX ux_memory_path ON memory_docs(scope, COALESCE(bot_id, ''), COALESCE(project_id, ''), rel_path);
 
-CREATE TABLE memory_doc_versions (                 -- 取代磁盘 backups/
+CREATE TABLE memory_doc_versions (
     doc_id        TEXT NOT NULL REFERENCES memory_docs(doc_id) ON DELETE CASCADE,
     version       INTEGER NOT NULL,
     content       TEXT NOT NULL,
@@ -294,12 +361,13 @@ CREATE TABLE memory_doc_versions (                 -- 取代磁盘 backups/
     PRIMARY KEY (doc_id, version)
 );
 
-CREATE TABLE memory_proposals (                    -- v5.3〔V53-9〕：changes_json 原生支持单文件与 archive_compact 复合多文件提案
+CREATE TABLE memory_proposals (
     proposal_id   TEXT PRIMARY KEY,
-    instance_id   TEXT NOT NULL REFERENCES bot_instances(instance_id) ON DELETE CASCADE,
+    bot_id        TEXT NOT NULL REFERENCES bot_profiles(bot_id) ON DELETE CASCADE,
+    instance_id   TEXT REFERENCES bot_instances(instance_id) ON DELETE CASCADE,
     action_type   TEXT NOT NULL CHECK (action_type IN ('update_memory', 'upsert_topic', 'archive_compact')),
     diff_preview  TEXT NOT NULL,
-    changes_json  TEXT NOT NULL,                   -- JSON 数组：[{target_scope, target_path, base_version, proposed_body}, ...]
+    changes_json  TEXT NOT NULL,
     status        TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'stale')),
     created_at    INTEGER NOT NULL,
     reviewed_at   INTEGER
@@ -317,12 +385,12 @@ END;
 CREATE TRIGGER memory_docs_ad AFTER DELETE ON memory_docs BEGIN
     INSERT INTO memory_fts(memory_fts, rowid, title, content) VALUES ('delete', old.id, old.title, old.content);
 END;
-CREATE TRIGGER memory_docs_au AFTER UPDATE OF title, content ON memory_docs BEGIN   -- 仅内容变化时重建索引
+CREATE TRIGGER memory_docs_au AFTER UPDATE OF title, content ON memory_docs BEGIN
     INSERT INTO memory_fts(memory_fts, rowid, title, content) VALUES ('delete', old.id, old.title, old.content);
     INSERT INTO memory_fts(rowid, title, content) VALUES (new.id, new.title, new.content);
 END;
 
--- 12. Decision Inbox：SQL VIEW + 确认表（终态条目"知悉"后不再展示）
+-- 13. Decision Inbox：13 分支 SQL VIEW（前端 Needs you 唯一真源）
 CREATE TABLE inbox_acks (
     item_type     TEXT NOT NULL,
     ref_id        TEXT NOT NULL,
@@ -341,9 +409,9 @@ SELECT * FROM (
     UNION ALL SELECT 'human_confirm', t.task_id, t.instance_id, t.status_changed_at, 3
         FROM tasks t WHERE t.status = 'human_active'
          AND NOT EXISTS (SELECT 1 FROM turns u WHERE u.channel_id = t.channel_id AND u.status = 'running')
-    UNION ALL SELECT 'task_stalled', task_id || '@' || stall_alert_at, instance_id, stall_alert_at, 2     -- v5.4〔V54-5〕：watchdog 静默卡死
+    UNION ALL SELECT 'task_stalled', task_id || '@' || stall_alert_at, instance_id, stall_alert_at, 2
         FROM tasks WHERE stall_alert_at IS NOT NULL AND status IN ('running', 'human_active')
-    UNION ALL SELECT 'task_guardrail', task_id || '#' || attempt, instance_id, status_changed_at, 2          -- v5.4〔V54-5〕：活跃死循环已中止暂停
+    UNION ALL SELECT 'task_guardrail', task_id || '#' || attempt, instance_id, status_changed_at, 2
         FROM tasks WHERE status = 'paused_guardrail'
     UNION ALL SELECT 'task_failed', task_id || '#' || attempt, instance_id, status_changed_at, 3
         FROM tasks WHERE status = 'failed'

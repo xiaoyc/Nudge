@@ -2,22 +2,22 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import {
-  LocalTransport,
-  handleWorkerEndTurn,
   insertMessage,
-  nudgePrepare,
   openDatabase,
+  seedDefaultProviders,
   upsertToolCallMessage,
 } from "../packages/hub/src/index.ts";
 
 const BASE_URL = (process.env.NUDGE_HUB_URL ?? "http://127.0.0.1:4174").replace(/\/$/, "");
 const PASSWORD = process.env.NUDGE_UI_PASSWORD ?? "nudge-dev";
 const DB_PATH = process.env.NUDGE_DB_PATH ?? join(homedir(), ".nudge", "nudge.db");
-const DEMO_REPO = join(homedir(), ".nudge", "demo-repo");
-const DEMO_SKILLS_ROOT = join(homedir(), ".nudge", "demo-skills");
+const DEMO_DIR = join(homedir(), ".nudge", "demo-v6");
+const NEBULA_REPO = join(DEMO_DIR, "nebula-ticket");
+const AURORA_REPO = join(DEMO_DIR, "aurora-gateway");
+const SKILLS_DIR = join(DEMO_DIR, "skills");
 
-const PROJECT_ID = "proj_demo_nebula";
-const INTEGRATION_BRANCH = `nudge/${PROJECT_ID}/integration`;
+const NEBULA_ID = "proj_demo_nebula";
+const AURORA_ID = "proj_demo_aurora";
 
 interface ApiClient {
   get<T>(path: string): Promise<T>;
@@ -26,24 +26,17 @@ interface ApiClient {
 
 async function createAuthedClient(): Promise<ApiClient> {
   const health = await fetch(`${BASE_URL}/api/health`);
-  if (!health.ok) {
-    throw new Error(`Hub health check failed: ${health.status} ${await health.text()}`);
-  }
+  if (!health.ok) throw new Error(`Hub health failed: ${health.status}`);
   const loginRes = await fetch(`${BASE_URL}/api/auth/login`, {
     method: "POST",
     headers: { "content-type": "application/json", origin: BASE_URL },
     body: JSON.stringify({ password: PASSWORD }),
   });
-  if (!loginRes.ok) {
-    throw new Error(`Hub login failed: ${loginRes.status} ${await loginRes.text()}`);
-  }
-  const setCookie = loginRes.headers.get("set-cookie");
-  if (!setCookie) {
-    throw new Error("Login succeeded but no set-cookie header was returned");
-  }
-  const cookie = setCookie.split(";")[0]!;
+  if (!loginRes.ok) throw new Error(`Hub login failed: ${loginRes.status}`);
+  const cookie = loginRes.headers.get("set-cookie")?.split(";")[0];
+  if (!cookie) throw new Error("No set-cookie returned from login");
 
-  async function request<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+  const request = async <T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> => {
     const res = await fetch(`${BASE_URL}${path}`, {
       method,
       headers: {
@@ -54,24 +47,22 @@ async function createAuthedClient(): Promise<ApiClient> {
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
     const text = await res.text();
-    if (!res.ok) {
-      throw new Error(`${method} ${path} failed (${res.status}): ${text}`);
-    }
+    if (!res.ok) throw new Error(`${method} ${path} (${res.status}): ${text}`);
     return JSON.parse(text) as T;
-  }
+  };
 
   return {
-    get: <T>(path: string) => request<T>("GET", path),
-    post: <T>(path: string, body?: unknown) => request<T>("POST", path, body),
+    get: <T>(p: string) => request<T>("GET", p),
+    post: <T>(p: string, b?: unknown) => request<T>("POST", p, b),
   };
 }
 
-function writeFileEnsureDir(filePath: string, content: string): void {
+function writeEnsure(filePath: string, content: string) {
   mkdirSync(dirname(filePath), { recursive: true });
   writeFileSync(filePath, content, "utf8");
 }
 
-function runGitSync(cwd: string, args: string[]): string {
+function git(cwd: string, args: string[]): string {
   const proc = Bun.spawnSync(["git", ...args], {
     cwd,
     stdin: "ignore",
@@ -79,111 +70,83 @@ function runGitSync(cwd: string, args: string[]): string {
     stderr: "pipe",
   });
   if (proc.exitCode !== 0) {
-    throw new Error(
-      `git ${args.join(" ")} failed (${proc.exitCode}): ${proc.stderr.toString() || proc.stdout.toString()}`
-    );
+    throw new Error(`git ${args.join(" ")} failed: ${proc.stderr.toString() || proc.stdout.toString()}`);
   }
   return proc.stdout.toString().trim();
 }
 
-function ensureDemoRepo(): void {
-  const gitDir = join(DEMO_REPO, ".git");
-  if (existsSync(gitDir)) {
-    console.log(`[repo] exists at ${DEMO_REPO}, skipping init`);
-    return;
+function findWorktreeForBranch(repoDir: string, branchName: string): string | null {
+  const res = git(repoDir, ["worktree", "list", "--porcelain"]);
+  let currentPath: string | null = null;
+  const targetRef = `refs/heads/${branchName}`;
+  for (const rawLine of res.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.startsWith("worktree ")) {
+      currentPath = line.slice("worktree ".length);
+    } else if (line.startsWith("branch ") && line.slice("branch ".length) === targetRef) {
+      return currentPath;
+    } else if (line === "") {
+      currentPath = null;
+    }
   }
-  mkdirSync(DEMO_REPO, { recursive: true });
-  runGitSync(DEMO_REPO, ["init", "-b", "main"]);
-  runGitSync(DEMO_REPO, ["config", "user.name", "Nudge Demo"]);
-  runGitSync(DEMO_REPO, ["config", "user.email", "demo@nudge.local"]);
-
-  writeFileEnsureDir(
-    join(DEMO_REPO, "README.md"),
-    `# 星云工单系统 (Nebula Ticket System)
-
-面向研发协作的轻量级工单与审批演示仓库，供 Nudge Hub 演示多 Agent 协作、Worktree 隔离开发与 Code Review 合并流。
-
-## 目录结构
-
-- \`src/server.ts\`：HTTP 服务与健康检查入口
-- \`src/auth.ts\`：Access / Refresh JWT 会话签发与校验
-- \`src/ui/LoginCard.tsx\`：移动端自适应登录卡片（Liquid Glass Tokens）
-- \`tests/auth.test.ts\`：鉴权模块基础单测
-
-## 开发与测试
-
-\`\`\`bash
-bun test
-\`\`\`
-`
-  );
-
-  writeFileEnsureDir(
-    join(DEMO_REPO, "package.json"),
-    JSON.stringify(
-      {
-        name: "nebula-ticket-demo",
-        version: "0.1.0",
-        private: true,
-        type: "module",
-        scripts: {
-          start: "bun src/server.ts",
-          test: "bun test",
-        },
-      },
-      null,
-      2
-    ) + "\n"
-  );
-
-  writeFileEnsureDir(
-    join(DEMO_REPO, "src/server.ts"),
-    `import { issueSession, verifyAccessToken } from "./auth.ts";
-
-export interface TicketSummary {
-  id: string;
-  title: string;
-  status: "open" | "in_progress" | "resolved";
+  return null;
 }
 
-export function createDemoServer(port = 4300) {
-  return Bun.serve({
-    port,
-    async fetch(req) {
-      const url = new URL(req.url);
-      if (url.pathname === "/health") {
-        return Response.json({ ok: true, service: "nebula-ticket" });
-      }
-      if (url.pathname === "/api/login" && req.method === "POST") {
-        const body = (await req.json().catch(() => ({}))) as { userId?: string };
-        if (!body.userId) {
-          return Response.json({ error: "userId required" }, { status: 400 });
-        }
-        return Response.json(issueSession(body.userId));
-      }
-      if (url.pathname === "/api/tickets") {
-        const auth = req.headers.get("authorization") ?? "";
-        const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-        const payload = verifyAccessToken(token);
-        if (!payload) {
-          return Response.json({ error: "Unauthorized" }, { status: 401 });
-        }
-        const tickets: TicketSummary[] = [
-          { id: "NEB-101", title: "移动端登录页适配液态玻璃卡片", status: "resolved" },
-          { id: "NEB-102", title: "接入 Refresh Token 自动轮换", status: "in_progress" },
-        ];
-        return Response.json({ userId: payload.sub, tickets });
-      }
-      return Response.json({ error: "Not Found" }, { status: 404 });
-    },
-  });
-}
-`
-  );
+function ensureDemoWorktree(
+  repoDir: string,
+  branchName: string,
+  wtPath: string,
+  baseRef: string,
+  writeFiles: (worktreeDir: string) => void,
+  commitMsg: string
+): { worktreePath: string; baseSha: string; headSha: string; diffStat: string } {
+  git(repoDir, ["worktree", "prune"]);
+  const baseSha = git(repoDir, ["rev-parse", baseRef]);
+  const hasBranch =
+    Bun.spawnSync(["git", "show-ref", "--verify", "--quiet", `refs/heads/${branchName}`], {
+      cwd: repoDir,
+      stdin: "ignore",
+    }).exitCode === 0;
 
-  writeFileEnsureDir(
-    join(DEMO_REPO, "src/auth.ts"),
-    `import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+  let worktreePath = wtPath;
+  if (!hasBranch) {
+    git(repoDir, ["worktree", "add", "-b", branchName, wtPath, baseRef]);
+    writeFiles(wtPath);
+    git(wtPath, ["add", "-A"]);
+    git(wtPath, ["commit", "-m", commitMsg]);
+  } else if (!existsSync(wtPath)) {
+    const existingWt = findWorktreeForBranch(repoDir, branchName);
+    if (existingWt && existsSync(existingWt)) {
+      worktreePath = existingWt;
+    } else {
+      git(repoDir, ["worktree", "add", wtPath, branchName]);
+    }
+  }
+
+  const headSha = git(repoDir, ["rev-parse", branchName]);
+  const diffStat = git(repoDir, ["diff", "--stat", `${baseSha}..${headSha}`]);
+  return { worktreePath, baseSha, headSha, diffStat };
+}
+
+function ensureNebulaRepo(): {
+  jwt: { worktreePath: string; baseSha: string; headSha: string; diffStat: string };
+  loginUi: { worktreePath: string; baseSha: string; headSha: string; diffStat: string };
+} {
+  const jwtBranch = "task/t_demo_jwt_rot-jwt-refresh-rotation";
+  const loginUiBranch = "task/t_demo_login_ui-mobile-login-polish";
+  if (!existsSync(join(NEBULA_REPO, ".git"))) {
+    mkdirSync(NEBULA_REPO, { recursive: true });
+    git(NEBULA_REPO, ["init", "-b", "main"]);
+    git(NEBULA_REPO, ["config", "user.name", "Nudge Demo"]);
+    git(NEBULA_REPO, ["config", "user.email", "demo@nudge.local"]);
+
+    writeEnsure(
+      join(NEBULA_REPO, "README.md"),
+      "# 星云工单系统 (Nebula Ticket)\n\n用于演示 Nudge v6 多会话、多 Provider 与 Diff 审阅的本地示例仓库。\n"
+    );
+    writeEnsure(
+      join(NEBULA_REPO, "src/auth.ts"),
+      `import { createHmac, timingSafeEqual } from "node:crypto";
 
 export interface TokenPayload {
   sub: string;
@@ -191,623 +154,52 @@ export interface TokenPayload {
   exp: number;
 }
 
-export interface SessionTokens {
-  accessToken: string;
-  refreshToken: string;
-  expiresIn: number;
-}
+const SECRET = process.env.NEBULA_JWT_SECRET ?? "nebula-demo-dev-secret";
 
-const DEFAULT_SECRET = process.env.NEBULA_JWT_SECRET ?? "nebula-demo-dev-secret";
-const ACCESS_TTL_SEC = 15 * 60;
-const REFRESH_TTL_SEC = 7 * 24 * 60 * 60;
-
-function base64UrlEncode(input: string): string {
-  return Buffer.from(input, "utf8").toString("base64url");
-}
-
-function sign(data: string, secret = DEFAULT_SECRET): string {
-  return createHmac("sha256", secret).update(data).digest("base64url");
-}
-
-export function createJwt(payload: TokenPayload, secret = DEFAULT_SECRET): string {
-  const header = base64UrlEncode(JSON.stringify({ alg: "HS256", typ: "JWT" }));
-  const body = base64UrlEncode(JSON.stringify(payload));
-  const sig = sign(\`\${header}.\${body}\`, secret);
+export function signToken(payload: TokenPayload): string {
+  const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+  const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const sig = createHmac("sha256", SECRET).update(\`\${header}.\${body}\`).digest("base64url");
   return \`\${header}.\${body}.\${sig}\`;
 }
 
-export function verifyJwt(token: string, secret = DEFAULT_SECRET): TokenPayload | null {
-  const parts = token.split(".");
-  if (parts.length !== 3) return null;
-  const [header, body, sig] = parts;
+export function verifyToken(token: string): TokenPayload | null {
+  const [header, body, sig] = token.split(".");
   if (!header || !body || !sig) return null;
-  const expected = sign(\`\${header}.\${body}\`, secret);
-  const a = Buffer.from(sig, "utf8");
-  const b = Buffer.from(expected, "utf8");
+  const expected = createHmac("sha256", SECRET).update(\`\${header}.\${body}\`).digest("base64url");
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
   if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
-  try {
-    const parsed = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as TokenPayload;
-    if (typeof parsed.exp !== "number" || parsed.exp < Math.floor(Date.now() / 1000)) {
-      return null;
-    }
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
-export function issueSession(userId: string, nowSec = Math.floor(Date.now() / 1000)): SessionTokens {
-  const accessToken = createJwt({ sub: userId, typ: "access", exp: nowSec + ACCESS_TTL_SEC });
-  const refreshToken = createJwt({ sub: userId, typ: "refresh", exp: nowSec + REFRESH_TTL_SEC });
-  return { accessToken, refreshToken, expiresIn: ACCESS_TTL_SEC };
-}
-
-export function verifyAccessToken(token: string): TokenPayload | null {
-  const payload = verifyJwt(token);
-  if (!payload || payload.typ !== "access") return null;
-  return payload;
-}
-
-export function generateOpaqueId(): string {
-  return randomBytes(12).toString("hex");
+  return JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as TokenPayload;
 }
 `
-  );
+    );
+    writeEnsure(
+      join(NEBULA_REPO, "tests/auth.test.ts"),
+      `import { describe, expect, test } from "bun:test";
+import { signToken, verifyToken } from "../src/auth.ts";
 
-  writeFileEnsureDir(
-    join(DEMO_REPO, "src/ui/LoginCard.tsx"),
-    `import React from "react";
-
-export interface LoginCardProps {
-  onSubmit?: (email: string) => void;
-  loading?: boolean;
-  errorMessage?: string | null;
-}
-
-export function LoginCard({ onSubmit, loading = false, errorMessage }: LoginCardProps) {
-  const [email, setEmail] = React.useState("");
-
-  return (
-    <section
-      className="mx-auto w-full max-w-sm rounded-3xl border border-white/25 bg-white/70 p-6 shadow-xl backdrop-blur-xl"
-      aria-label="星云工单系统登录"
-    >
-      <header className="mb-5 space-y-1">
-        <p className="text-xs font-medium tracking-wide text-slate-500">NEBULA WORKSPACE</p>
-        <h1 className="text-xl font-semibold text-slate-900">登录星云工单系统</h1>
-      </header>
-
-      <form
-        className="space-y-4"
-        onSubmit={(e) => {
-          e.preventDefault();
-          onSubmit?.(email.trim());
-        }}
-      >
-        <label className="block space-y-1.5">
-          <span className="text-xs font-medium text-slate-700">工作邮箱</span>
-          <input
-            type="email"
-            required
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            placeholder="you@nebula.local"
-            className="h-11 w-full rounded-2xl border border-slate-200 bg-white/80 px-3.5 text-sm text-slate-900 outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-500/25"
-          />
-        </label>
-
-        {errorMessage && (
-          <p role="alert" className="rounded-xl bg-rose-50 px-3 py-2 text-xs text-rose-700">
-            {errorMessage}
-          </p>
-        )}
-
-        <button
-          type="submit"
-          disabled={loading}
-          className="h-11 w-full rounded-2xl bg-slate-900 text-sm font-medium text-white transition hover:bg-slate-800 disabled:opacity-60"
-        >
-          {loading ? "正在验证…" : "继续"}
-        </button>
-      </form>
-    </section>
-  );
-}
-`
-  );
-
-  writeFileEnsureDir(
-    join(DEMO_REPO, "tests/auth.test.ts"),
-    `import { describe, expect, test } from "bun:test";
-import { issueSession, verifyAccessToken, verifyJwt } from "../src/auth.ts";
-
-describe("nebula auth baseline", () => {
-  test("issues valid access and refresh tokens", () => {
-    const tokens = issueSession("u_alice");
-    const access = verifyAccessToken(tokens.accessToken);
-    const refresh = verifyJwt(tokens.refreshToken);
-
-    expect(access?.sub).toBe("u_alice");
-    expect(access?.typ).toBe("access");
-    expect(refresh?.typ).toBe("refresh");
-  });
-
-  test("rejects refresh token as access token", () => {
-    const tokens = issueSession("u_bob");
-    expect(verifyAccessToken(tokens.refreshToken)).toBeNull();
-  });
-
-  test("rejects expired tokens", () => {
-    const expired = issueSession("u_carol", Math.floor(Date.now() / 1000) - 3600);
-    expect(verifyAccessToken(expired.accessToken)).toBeNull();
+describe("auth baseline", () => {
+  test("verifies valid token", () => {
+    const t = signToken({ sub: "u_1", typ: "access", exp: Math.floor(Date.now() / 1000) + 900 });
+    expect(verifyToken(t)?.sub).toBe("u_1");
   });
 });
 `
-  );
-
-  runGitSync(DEMO_REPO, ["add", "-A"]);
-  runGitSync(DEMO_REPO, ["commit", "-m", "chore: initialize Nebula Ticket System demo repository"]);
-  console.log(`[repo] initialized ${DEMO_REPO} on main`);
-}
-
-function ensureDemoSkillFiles(): { guideDir: string; a11yDir: string } {
-  const guideDir = join(DEMO_SKILLS_ROOT, "nebula-project-guide");
-  const a11yDir = join(DEMO_SKILLS_ROOT, "ui-a11y-audit");
-
-  writeFileEnsureDir(
-    join(guideDir, "SKILL.md"),
-    `---
-name: nebula-project-guide
-version: 1.0.0
-description: 星云工单系统的架构约定、鉴权协议、单测基线与设计 Token
----
-
-# 星云工单系统研发规范 (Project Skill)
-
-## 1. 架构分层
-- \`src/server.ts\`：仅负责路由编排、参数校验与响应序列化，不直接操作加密原语。
-- \`src/auth.ts\`：集中维护 JWT 签发、验签与 Refresh Token 轮换状态机。
-- \`src/ui/\`：无业务副作用的 React 展示组件，统一使用液态玻璃 Token。
-
-## 2. 鉴权协议
-- Access Token 有效期为 \`15 分钟\`，Refresh Token 有效期为 \`7 天\`。
-- Refresh Token 必须携带 \`jti\` 与 \`fam\`（token family），发生重放时须立即吊销整条家族链。
-- 严禁把 Refresh Token 当作 Bearer Access Token 放行。
-
-## 3. 测试基线
-- 任何涉及 \`src/auth.ts\` 的改动都必须同步补齐 \`tests/auth.test.ts\` 的正常、过期、伪造与重放用例。
-- 合并前通过 \`bun test\`，保持零外部网络依赖。
-
-## 4. UI Token
-- 卡片圆角：\`rounded-3xl\`（24px）
-- 控件最小触控热区高度：\`44px\`（\`h-11\`）
-- 玻璃表面：\`bg-white/70 backdrop-blur-xl border-white/25\`
-`
-  );
-
-  writeFileEnsureDir(
-    join(a11yDir, "SKILL.md"),
-    `---
-name: ui-a11y-audit
-version: 0.9.0
-description: 检查对比度、触控热区、键盘导航与移动端底栏可读性
----
-
-# 无障碍与移动端适配审计清单
-
-## 对比度与可读性
-- [ ] 正文与背景对比度满足 WCAG AA >= 4.5:1（玻璃浮层叠加暗背景时必须补充半透明遮罩）。
-- [ ] 表单错误文案使用 \`role="alert"\`，不能仅依赖边框颜色表达错误态。
-
-## 触控热区与移动底栏
-- [ ] 所有主操作按钮、输入框与底栏导航项高度不低于 \`44px\`。
-- [ ] 底栏预留 \`env(safe-area-inset-bottom)\`，避免遮挡主列表最后一项。
-
-## 键盘导航
-- [ ] 弹窗与审查抽屉支持 \`Escape\` 关闭并恢复焦点。
-- [ ] 所有纯图标按钮具备清晰的 \`aria-label\`。
-`
-  );
-
-  return { guideDir, a11yDir };
-}
-
-async function seedViaApi(api: ApiClient) {
-  // 3. Project
-  const { projects } = await api.get<{ projects: Array<{ project_id: string }> }>("/api/projects");
-  if (!projects.some((p) => p.project_id === PROJECT_ID)) {
-    await api.post("/api/projects", {
-      project_id: PROJECT_ID,
-      display_name: "星云工单系统 (Nebula Demo)",
-      repo_path: DEMO_REPO,
-      base_branch: "main",
-      integration_branch: INTEGRATION_BRANCH,
-    });
-    console.log(`[project] created ${PROJECT_ID}`);
-  } else {
-    console.log(`[project] ${PROJECT_ID} already exists`);
-  }
-
-  // 4. Bots & Instances
-  const botDefs = [
-    { bot_id: "bot_pm", display_name: "产品经理 PM" },
-    { bot_id: "bot_dev", display_name: "全栈开发 Dev" },
-    { bot_id: "bot_qa", display_name: "质量测试 QA" },
-    { bot_id: "bot_design", display_name: "交互设计 Design" },
-  ];
-  const instDefs = [
-    { instance_id: "inst_demo_pm", bot_id: "bot_pm", display_name: "PM · 星云工单" },
-    { instance_id: "inst_demo_dev", bot_id: "bot_dev", display_name: "开发 · 星云工单" },
-    { instance_id: "inst_demo_qa", bot_id: "bot_qa", display_name: "测试 · 星云工单" },
-    { instance_id: "inst_demo_design", bot_id: "bot_design", display_name: "设计 · 星云工单" },
-  ];
-
-  const { bots } = await api.get<{ bots: Array<{ bot_id: string }> }>("/api/bots");
-  const botIds = new Set(bots.map((b) => b.bot_id));
-  for (const b of botDefs) {
-    if (!botIds.has(b.bot_id)) {
-      await api.post("/api/bots", b);
-      console.log(`[bot] created ${b.bot_id}`);
-    }
-  }
-
-  const { instances } = await api.get<{ instances: Array<{ instance_id: string }> }>(
-    "/api/instances"
-  );
-  const instIds = new Set(instances.map((i) => i.instance_id));
-  for (const inst of instDefs) {
-    if (!instIds.has(inst.instance_id)) {
-      await api.post("/api/instances", {
-        ...inst,
-        project_id: PROJECT_ID,
-      });
-      console.log(`[instance] created ${inst.instance_id}`);
-    }
-  }
-
-  // 5. Skills
-  const { guideDir, a11yDir } = ensureDemoSkillFiles();
-  const skillState = await api.get<{
-    skills: Array<{ skill_id: string; version: string; status: string }>;
-    bindings: Array<{ instance_id: string; skill_id: string; skill_version: string }>;
-  }>("/api/skills");
-
-  let guideSkill = skillState.skills.find(
-    (s) => s.skill_id === "nebula-project-guide" && s.version === "1.0.0"
-  );
-  if (!guideSkill) {
-    const imported = await api.post<{ skill: { skill_id: string; version: string; status: string } }>(
-      "/api/skills/import",
-      {
-        sourceType: "local",
-        skillId: "nebula-project-guide",
-        version: "1.0.0",
-        name: "星云项目研发规范 (Project Skill)",
-        description: "星云工单系统的架构约定、鉴权协议、单测基线与设计 Token",
-        sourceDir: guideDir,
-      }
     );
-    guideSkill = imported.skill;
-    console.log("[skill] imported nebula-project-guide@1.0.0");
-  }
-  if (guideSkill.status !== "approved") {
-    await api.post("/api/skills/status", {
-      skillId: "nebula-project-guide",
-      version: "1.0.0",
-      status: "approved",
-    });
-    console.log("[skill] approved nebula-project-guide@1.0.0");
+    git(NEBULA_REPO, ["add", "-A"]);
+    git(NEBULA_REPO, ["commit", "-m", "chore: init nebula demo repo"]);
   }
 
-  for (const inst of instDefs) {
-    const alreadyBound = skillState.bindings.some(
-      (b) =>
-        b.instance_id === inst.instance_id &&
-        b.skill_id === "nebula-project-guide" &&
-        b.skill_version === "1.0.0"
-    );
-    if (!alreadyBound) {
-      await api.post("/api/skills/bind", {
-        instanceId: inst.instance_id,
-        skillId: "nebula-project-guide",
-        skillVersion: "1.0.0",
-        scope: "both",
-      });
-      console.log(`[skill] bound nebula-project-guide@1.0.0 -> ${inst.instance_id}`);
-    }
-  }
-
-  const hasA11y = skillState.skills.some(
-    (s) => s.skill_id === "ui-a11y-audit" && s.version === "0.9.0"
-  );
-  if (!hasA11y) {
-    await api.post("/api/skills/import", {
-      sourceType: "local",
-      skillId: "ui-a11y-audit",
-      version: "0.9.0",
-      name: "无障碍与移动端适配审计",
-      description: "检查对比度、触控热区、键盘导航与移动端底栏可读性",
-      sourceDir: a11yDir,
-    });
-    console.log("[skill] imported ui-a11y-audit@0.9.0 (pending_review)");
-  }
-
-  // 6. Memory SSOT & Pending Proposal
-  const { docs: existingDocs } = await api.get<{
-    docs: Array<{
-      doc_id: string;
-      scope: "shared" | "global" | "project";
-      bot_id: string | null;
-      project_id: string | null;
-      rel_path: string;
-      version: number;
-      content: string;
-    }>;
-  }>("/api/memory/docs");
-
-  async function ensureMemoryDoc(input: {
-    scope: "shared" | "global" | "project";
-    botId?: string | null;
-    projectId?: string | null;
-    kind: "user_profile" | "bot_card" | "memory" | "topic" | "history";
-    relPath: string;
-    title: string;
-    summary: string;
-    content: string;
-  }) {
-    const botId = input.scope === "shared" ? null : (input.botId ?? null);
-    const projectId = input.scope === "project" ? (input.projectId ?? null) : null;
-    const found = existingDocs.find(
-      (d) =>
-        d.scope === input.scope &&
-        (d.bot_id ?? null) === botId &&
-        (d.project_id ?? null) === projectId &&
-        d.rel_path === input.relPath
-    );
-    if (found) return found;
-    const res = await api.post<{
-      doc: {
-        doc_id: string;
-        scope: "shared" | "global" | "project";
-        bot_id: string | null;
-        project_id: string | null;
-        rel_path: string;
-        version: number;
-        content: string;
-      };
-    }>("/api/memory/docs", input);
-    console.log(`[memory] created ${input.scope}:${botId ?? "-"}:${projectId ?? "-"}:${input.relPath} (v${res.doc.version})`);
-    return res.doc;
-  }
-
-  await ensureMemoryDoc({
-    scope: "shared",
-    kind: "user_profile",
-    relPath: "USER.md",
-    title: "用户协作偏好",
-    summary: "评审偏好、语言习惯与风险红线",
-    content: `# 用户协作偏好
-
-- **沟通语言**：默认使用简洁清晰的中文汇报，关键标识符与路径保留英文原文。
-- **审查偏好**：涉及鉴权、数据库迁移、合并锁的改动，必须先展示真实 Diff 与测试结果再合并。
-- **发布策略**：所有子任务先合入集成分支 \`${INTEGRATION_BRANCH}\`，确认回归通过后再由人类统一 Promote 到 \`main\`。
-- **移动端体验**：关注 390px 窄屏可读性、44px 触控热区与 Liquid Glass 浮层对比度。
-`,
-  });
-
-  const botCards = [
-    {
-      botId: "bot_pm",
-      title: "产品经理 PM · 角色卡",
-      summary: "需求拆解、验收标准与跨角色排期协调",
-      content: `# 产品经理 PM (Role Card)
-
-- **核心职责**：把业务目标拆解为可独立合并的垂直切片（Vertical Slice），维护验收标准与风险清单。
-- **协作方式**：通过跨 Bot 工单与设计、开发、测试对齐依赖，避免阻塞主链路。
-- **输出规范**：每项需求包含背景、非目标、验收条件与回滚方案。
-`,
-    },
-    {
-      botId: "bot_dev",
-      title: "全栈开发 Dev · 角色卡",
-      summary: "架构实现、Worktree 隔离开发与单元测试",
-      content: `# 全栈开发 Dev (Role Card)
-
-- **核心职责**：在独立 Worktree 分支实现功能与修复，提交可审查的最小 Diff 与单测覆盖。
-- **工程纪律**：遵守 \`nebula-project-guide\` Skill；禁止绕过类型校验或删除失败断言。
-- **记忆维护**：发现跨任务复用的架构约束时，通过 \`/review\` 提案申请写入 \`MEMORY.md\`。
-`,
-    },
-    {
-      botId: "bot_qa",
-      title: "质量测试 QA · 角色卡",
-      summary: "回归矩阵、边界用例与风险签核",
-      content: `# 质量测试 QA (Role Card)
-
-- **核心职责**：设计端到端与边界用例矩阵，重点验证鉴权失效、重放攻击、并发与弱网重试。
-- **验收原则**：所有 Bug 报告须附带可复现步骤、实际/预期差异与影响范围。
-`,
-    },
-    {
-      botId: "bot_design",
-      title: "交互设计 Design · 角色卡",
-      summary: "视觉 Token、液态玻璃规范与无障碍体验",
-      content: `# 交互设计 Design (Role Card)
-
-- **核心职责**：维护移动端液态玻璃视觉 Token、圆角与间距体系，把关对比度与键盘导航体验。
-- **交付标准**：规范必须可直接映射到 Tailwind 原子类与响应式断点。
-`,
-    },
-  ];
-
-  for (const card of botCards) {
-    await ensureMemoryDoc({
-      scope: "global",
-      botId: card.botId,
-      kind: "bot_card",
-      relPath: "BOT_CARD.md",
-      title: card.title,
-      summary: card.summary,
-      content: card.content,
-    });
-  }
-
-  const devMemoryDoc = await ensureMemoryDoc({
-    scope: "project",
-    botId: "bot_dev",
-    projectId: PROJECT_ID,
-    kind: "memory",
-    relPath: "MEMORY.md",
-    title: "项目开发记忆 · 星云工单",
-    summary: "当前集成分支约定、鉴权基线与待沉淀决策",
-    content: `# 星云工单系统 · 开发记忆
-
-## 仓库与分支
-- 主分支：\`main\`
-- 集成分支：\`${INTEGRATION_BRANCH}\`
-- 测试基线：\`bun test\`（当前覆盖 JWT 签发与基础验签）
-
-## 已知约束
-- \`src/auth.ts\` 目前仅提供无状态 Access/Refresh JWT，尚未记录 token family 与吊销状态。
-- \`src/ui/LoginCard.tsx\` 已采用液态玻璃 Token，后续新增表单需沿用 \`h-11\` 触控高度。
-`,
-  });
-
-  await ensureMemoryDoc({
-    scope: "project",
-    botId: "bot_dev",
-    projectId: PROJECT_ID,
-    kind: "topic",
-    relPath: "topics/auth-architecture.md",
-    title: "鉴权架构与令牌轮换",
-    summary: "JWT Access/Refresh 双令牌设计、防重放与吊销策略",
-    content: `# 鉴权架构与令牌轮换 (Topic)
-
-## 双令牌模型
-1. **Access Token**：短生命周期（15 分钟），仅用于业务 API 鉴权。
-2. **Refresh Token**：长生命周期（7 天），携带 \`jti\` 与 \`fam\` 字段，每次刷新必须签发新对并作废旧 \`jti\`。
-
-## 重放检测
-若已作废的 \`jti\` 再次提交刷新请求，视为凭据泄露，立即把整个 \`fam\` 家族标记为 revoked，迫使用户重新登录。
-
-## 演进路线
-- Phase 1（当前 Demo）：进程内 \`RefreshStore\` 验证状态机与单测边界。
-- Phase 2（生产化）：切换至持久化 KV / SQLite，并记录设备指纹与审计日志。
-`,
-  });
-
-  const { proposals } = await api.get<{
-    proposals: Array<{
-      proposal_id: string;
-      instance_id: string;
-      action_type: string;
-      status: string;
-      changes_json: string;
-    }>;
-  }>("/api/memory/proposals");
-
-  const hasPendingDevProposal = proposals.some(
-    (p) =>
-      p.instance_id === "inst_demo_dev" &&
-      p.action_type === "update_memory" &&
-      p.status === "pending" &&
-      p.changes_json.includes('"MEMORY.md"')
-  );
-
-  if (!hasPendingDevProposal) {
-    const proposedBody = `${devMemoryDoc.content.trim()}
-
-## JWT Refresh Rotation 决策（待确认）
-- 在 \`src/auth.ts\` 中新增 \`jti\` 与 \`fam\` 声明，由 \`rotateRefreshToken()\` 执行一次性轮换。
-- 检测到旧 Refresh Token 重放时，自动吊销整条 token family，返回 \`null\` 并由上层触发 401。
-- 回归测试需覆盖：正常轮换、重复使用触发家族吊销、跨用户伪造签名拦截。
-`;
-    const diffPreview = [
-      "--- a/MEMORY.md",
-      "+++ b/MEMORY.md",
-      "@@ -10,3 +10,8 @@",
-      " ## 已知约束",
-      " - `src/auth.ts` 目前仅提供无状态 Access/Refresh JWT，尚未记录 token family 与吊销状态。",
-      " - `src/ui/LoginCard.tsx` 已采用液态玻璃 Token，后续新增表单需沿用 `h-11` 触控高度。",
-      "+",
-      "+## JWT Refresh Rotation 决策（待确认）",
-      "+- 在 `src/auth.ts` 中新增 `jti` 与 `fam` 声明，由 `rotateRefreshToken()` 执行一次性轮换。",
-      "+- 检测到旧 Refresh Token 重放时，自动吊销整条 token family，返回 `null` 并由上层触发 401。",
-      "+- 回归测试需覆盖：正常轮换、重复使用触发家族吊销、跨用户伪造签名拦截。",
-    ].join("\n");
-
-    const { proposal } = await api.post<{ proposal: { proposal_id: string } }>(
-      "/api/memory/proposals",
-      {
-        instanceId: "inst_demo_dev",
-        actionType: "update_memory",
-        diffPreview,
-        changes: [
-          {
-            target_scope: "project",
-            target_path: "MEMORY.md",
-            kind: "memory",
-            title: "项目开发记忆 · 星云工单",
-            summary: "沉淀 JWT Refresh Rotation 轮换与重放吊销决策",
-            base_version: devMemoryDoc.version,
-            proposed_body: proposedBody,
-          },
-        ],
-      }
-    );
-    console.log(`[memory] created pending proposal ${proposal.proposal_id} (base_version=${devMemoryDoc.version})`);
-  } else {
-    console.log("[memory] pending update_memory proposal for MEMORY.md already exists");
-  }
-}
-
-async function seedViaDatabase() {
-  const db = openDatabase(DB_PATH);
-  const transport = new LocalTransport();
-  const now = Date.now();
-
-  const countMessages = (channelId: string): number =>
-    (db.query("SELECT COUNT(*) AS c FROM messages WHERE channel_id = ?").get(channelId) as { c: number }).c;
-
-  const ensureChannel = (channelId: string, type: "task_chat" | "ticket", title: string, createdAt = now) => {
-    db.query(
-      "INSERT OR IGNORE INTO channels (channel_id, type, title, status, created_at) VALUES (?, ?, ?, 'open', ?)"
-    ).run(channelId, type, title, createdAt);
-  };
-
-  try {
-    // Task 1: waiting_review with REAL git diff
-    const t1Id = "t_demo_jwt_refresh";
-    const t1Slug = "jwt-refresh-rotation";
-    const t1Branch = `task/${t1Id}-${t1Slug}`;
-    const t1Ch = `ch_task_${t1Id}`;
-    const t1Exists = db.query("SELECT task_id FROM tasks WHERE task_id = ?").get(t1Id);
-
-    if (!t1Exists) {
-      ensureChannel(t1Ch, "task_chat", t1Slug, now - 45 * 60_000);
-      // IMPORTANT: insert as 'preparing' (NEVER 'queued') so the live daemon does not claim it
-      db.query(
-        `INSERT INTO tasks (
-          task_id, instance_id, channel_id, machine_id, slug, branch_name,
-          status, prep_step, brief, status_changed_at, created_at, updated_at
-        ) VALUES (?, 'inst_demo_dev', ?, 'local', ?, ?, 'preparing', 0, ?, ?, ?, ?)`
-      ).run(
-        t1Id,
-        t1Ch,
-        t1Slug,
-        t1Branch,
-        "实现 JWT Refresh Token 一次性轮换与重放检测（fam + jti），并在 tests/auth.test.ts 补充轮换与家族吊销单测。",
-        now - 45 * 60_000,
-        now - 45 * 60_000,
-        now - 45 * 60_000
-      );
-
-      const prep1 = await nudgePrepare(db, transport, t1Id);
-      console.log(`[task] prepared ${t1Id} at ${prep1.worktreePath}`);
-
-      writeFileEnsureDir(
-        join(prep1.worktreePath, "src/auth.ts"),
-        `import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+  const jwt = ensureDemoWorktree(
+    NEBULA_REPO,
+    jwtBranch,
+    join(DEMO_DIR, "nebula-wt-jwt"),
+    "main",
+    (wtPath) => {
+      writeEnsure(
+        join(wtPath, "src/auth.ts"),
+        `import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 
 export interface TokenPayload {
   sub: string;
@@ -817,753 +209,680 @@ export interface TokenPayload {
   fam?: string;
 }
 
-export interface SessionTokens {
-  accessToken: string;
-  refreshToken: string;
-  expiresIn: number;
-  familyId: string;
-}
-
-const DEFAULT_SECRET = process.env.NEBULA_JWT_SECRET ?? "nebula-demo-dev-secret";
-const ACCESS_TTL_SEC = 15 * 60;
-const REFRESH_TTL_SEC = 7 * 24 * 60 * 60;
-
-/**
- * In-memory refresh rotation ledger for demo & unit tests.
- * Tracks active jti per family and immediately revokes the whole family on replay.
- */
-const activeRefreshByFamily = new Map<string, string>();
-const consumedRefreshJtis = new Set<string>();
+const SECRET = process.env.NEBULA_JWT_SECRET ?? "nebula-demo-dev-secret";
+const usedRefreshJtis = new Set<string>();
 const revokedFamilies = new Set<string>();
 
-function base64UrlEncode(input: string): string {
-  return Buffer.from(input, "utf8").toString("base64url");
-}
-
-function sign(data: string, secret = DEFAULT_SECRET): string {
-  return createHmac("sha256", secret).update(data).digest("base64url");
-}
-
-export function createJwt(payload: TokenPayload, secret = DEFAULT_SECRET): string {
-  const header = base64UrlEncode(JSON.stringify({ alg: "HS256", typ: "JWT" }));
-  const body = base64UrlEncode(JSON.stringify(payload));
-  const sig = sign(\`\${header}.\${body}\`, secret);
+export function signToken(payload: TokenPayload): string {
+  const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
+  const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const sig = createHmac("sha256", SECRET).update(\`\${header}.\${body}\`).digest("base64url");
   return \`\${header}.\${body}.\${sig}\`;
 }
 
-export function verifyJwt(token: string, secret = DEFAULT_SECRET): TokenPayload | null {
-  const parts = token.split(".");
-  if (parts.length !== 3) return null;
-  const [header, body, sig] = parts;
+export function verifyToken(token: string): TokenPayload | null {
+  const [header, body, sig] = token.split(".");
   if (!header || !body || !sig) return null;
-  const expected = sign(\`\${header}.\${body}\`, secret);
-  const a = Buffer.from(sig, "utf8");
-  const b = Buffer.from(expected, "utf8");
+  const expected = createHmac("sha256", SECRET).update(\`\${header}.\${body}\`).digest("base64url");
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
   if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
-  try {
-    const parsed = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as TokenPayload;
-    if (typeof parsed.exp !== "number" || parsed.exp < Math.floor(Date.now() / 1000)) {
-      return null;
-    }
-    return parsed;
-  } catch {
+  return JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as TokenPayload;
+}
+
+export function rotateRefreshToken(refreshToken: string, nowSec = Math.floor(Date.now() / 1000)) {
+  const payload = verifyToken(refreshToken);
+  if (!payload || payload.typ !== "refresh" || !payload.jti || !payload.fam) return null;
+  if (payload.exp < nowSec || revokedFamilies.has(payload.fam)) return null;
+  if (usedRefreshJtis.has(payload.jti)) {
+    revokedFamilies.add(payload.fam);
     return null;
   }
-}
-
-export function issueSession(
-  userId: string,
-  nowSec = Math.floor(Date.now() / 1000),
-  familyId = generateOpaqueId()
-): SessionTokens {
-  const jti = generateOpaqueId();
-  const accessToken = createJwt({ sub: userId, typ: "access", exp: nowSec + ACCESS_TTL_SEC });
-  const refreshToken = createJwt({
-    sub: userId,
-    typ: "refresh",
-    exp: nowSec + REFRESH_TTL_SEC,
-    jti,
-    fam: familyId,
-  });
-  activeRefreshByFamily.set(familyId, jti);
-  return { accessToken, refreshToken, expiresIn: ACCESS_TTL_SEC, familyId };
-}
-
-export function rotateRefreshToken(
-  refreshToken: string,
-  nowSec = Math.floor(Date.now() / 1000)
-): SessionTokens | null {
-  const payload = verifyJwt(refreshToken);
-  if (!payload || payload.typ !== "refresh" || !payload.jti || !payload.fam) {
-    return null;
-  }
-  if (revokedFamilies.has(payload.fam)) {
-    return null;
-  }
-  if (consumedRefreshJtis.has(payload.jti) || activeRefreshByFamily.get(payload.fam) !== payload.jti) {
-    // Replay detected: revoke the entire token family immediately.
-    revokeFamily(payload.fam);
-    return null;
-  }
-  consumedRefreshJtis.add(payload.jti);
-  return issueSession(payload.sub, nowSec, payload.fam);
-}
-
-export function revokeFamily(familyId: string): void {
-  revokedFamilies.add(familyId);
-  activeRefreshByFamily.delete(familyId);
-}
-
-export function isFamilyRevoked(familyId: string): boolean {
-  return revokedFamilies.has(familyId);
-}
-
-export function verifyAccessToken(token: string): TokenPayload | null {
-  const payload = verifyJwt(token);
-  if (!payload || payload.typ !== "access") return null;
-  return payload;
-}
-
-export function generateOpaqueId(): string {
-  return randomBytes(12).toString("hex");
+  usedRefreshJtis.add(payload.jti);
+  return {
+    accessToken: signToken({ sub: payload.sub, typ: "access", exp: nowSec + 900 }),
+    refreshToken: signToken({
+      sub: payload.sub,
+      typ: "refresh",
+      exp: nowSec + 7 * 86400,
+      jti: randomUUID(),
+      fam: payload.fam,
+    }),
+  };
 }
 `
       );
-
-      writeFileEnsureDir(
-        join(prep1.worktreePath, "tests/auth.test.ts"),
+      writeEnsure(
+        join(wtPath, "tests/auth.test.ts"),
         `import { describe, expect, test } from "bun:test";
-import {
-  isFamilyRevoked,
-  issueSession,
-  revokeFamily,
-  rotateRefreshToken,
-  verifyAccessToken,
-  verifyJwt,
-} from "../src/auth.ts";
+import { rotateRefreshToken, signToken, verifyToken } from "../src/auth.ts";
 
-describe("nebula auth baseline", () => {
-  test("issues valid access and refresh tokens with family metadata", () => {
-    const tokens = issueSession("u_alice");
-    const access = verifyAccessToken(tokens.accessToken);
-    const refresh = verifyJwt(tokens.refreshToken);
-
-    expect(access?.sub).toBe("u_alice");
-    expect(access?.typ).toBe("access");
-    expect(refresh?.typ).toBe("refresh");
-    expect(refresh?.fam).toBe(tokens.familyId);
-    expect(typeof refresh?.jti).toBe("string");
+describe("auth baseline & refresh rotation", () => {
+  test("verifies valid token", () => {
+    const t = signToken({ sub: "u_1", typ: "access", exp: Math.floor(Date.now() / 1000) + 900 });
+    expect(verifyToken(t)?.sub).toBe("u_1");
   });
 
-  test("rejects refresh token as access token", () => {
-    const tokens = issueSession("u_bob");
-    expect(verifyAccessToken(tokens.refreshToken)).toBeNull();
-  });
-
-  test("rejects expired tokens", () => {
-    const expired = issueSession("u_carol", Math.floor(Date.now() / 1000) - 3600);
-    expect(verifyAccessToken(expired.accessToken)).toBeNull();
-  });
-
-  test("rotates refresh token once and revokes family on replay", () => {
-    const initial = issueSession("u_dave");
-    const rotated = rotateRefreshToken(initial.refreshToken);
-    expect(rotated).not.toBeNull();
-    expect(rotated?.familyId).toBe(initial.familyId);
-    expect(rotated?.refreshToken).not.toBe(initial.refreshToken);
-
-    // Replaying the consumed refresh token must fail and revoke the family.
-    expect(rotateRefreshToken(initial.refreshToken)).toBeNull();
-    expect(isFamilyRevoked(initial.familyId)).toBe(true);
-    expect(rotateRefreshToken(rotated!.refreshToken)).toBeNull();
-  });
-
-  test("explicit revokeFamily blocks subsequent rotations", () => {
-    const session = issueSession("u_eve");
-    revokeFamily(session.familyId);
-    expect(rotateRefreshToken(session.refreshToken)).toBeNull();
+  test("revokes whole token family on replay", () => {
+    const now = Math.floor(Date.now() / 1000);
+    const r1 = signToken({ sub: "u_1", typ: "refresh", exp: now + 3600, jti: "j1", fam: "f1" });
+    const next = rotateRefreshToken(r1, now);
+    expect(next).not.toBeNull();
+    // Replay r1 -> revokes family f1
+    expect(rotateRefreshToken(r1, now)).toBeNull();
+    expect(rotateRefreshToken(next!.refreshToken, now)).toBeNull();
   });
 });
 `
       );
+    },
+    "feat(auth): add refresh token rotation and replay detection"
+  );
 
-      const endTurn = await handleWorkerEndTurn(db, transport, t1Id);
-      console.log(`[task] ${t1Id} -> ${endTurn.status} (${endTurn.headSha.slice(0, 7)})`);
-    } else {
-      console.log(`[task] ${t1Id} already exists`);
-    }
+  const loginUi = ensureDemoWorktree(
+    NEBULA_REPO,
+    loginUiBranch,
+    join(DEMO_DIR, "nebula-wt-login-ui"),
+    "main",
+    (wtPath) => {
+      writeEnsure(
+        join(wtPath, "src/login-card.ts"),
+        `export interface LoginCardStyle {
+  borderRadiusPx: number;
+  minTouchTargetPx: number;
+  horizontalPaddingPx: number;
+  maxWidthPx: number;
+}
 
-    if (countMessages(t1Ch) === 0) {
-      const t0 = now - 42 * 60_000;
-      insertMessage(db, {
-        channelId: t1Ch,
-        kind: "system",
-        senderRole: "system",
-        senderId: "hub",
-        content: `已创建隔离 Worktree 分支 \`${t1Branch}\`，并只读挂载技能 \`nebula-project-guide@1.0.0\`。`,
-        createdAt: t0,
-      });
-      insertMessage(db, {
-        channelId: t1Ch,
-        kind: "thought",
-        senderRole: "worker",
-        senderId: t1Id,
-        content: "先查阅 .nudge/skills/nebula-project-guide/SKILL.md 中关于 Refresh Token fam 与 jti 的约定，再改造 src/auth.ts 并补齐重放与显式吊销单测。",
-        createdAt: t0 + 10_000,
-      });
-      upsertToolCallMessage(db, {
-        channelId: t1Ch,
-        toolCallId: "tc_demo_t1_read_skill",
-        senderRole: "worker",
-        senderId: t1Id,
-        content: "read_file .nudge/skills/nebula-project-guide/SKILL.md",
-        meta: { status: "completed", tool: "read_file", path: ".nudge/skills/nebula-project-guide/SKILL.md" },
-        taskId: t1Id,
-        createdAt: t0 + 20_000,
-      });
-      upsertToolCallMessage(db, {
-        channelId: t1Ch,
-        toolCallId: "tc_demo_t1_edit_auth",
-        senderRole: "worker",
-        senderId: t1Id,
-        content: "edit_file src/auth.ts",
-        meta: { status: "completed", tool: "edit_file", path: "src/auth.ts", added: 48, removed: 4 },
-        taskId: t1Id,
-        createdAt: t0 + 60_000,
-      });
-      upsertToolCallMessage(db, {
-        channelId: t1Ch,
-        toolCallId: "tc_demo_t1_edit_tests",
-        senderRole: "worker",
-        senderId: t1Id,
-        content: "edit_file tests/auth.test.ts",
-        meta: { status: "completed", tool: "edit_file", path: "tests/auth.test.ts", added: 31, removed: 2 },
-        taskId: t1Id,
-        createdAt: t0 + 90_000,
-      });
-      upsertToolCallMessage(db, {
-        channelId: t1Ch,
-        toolCallId: "tc_demo_t1_run_tests",
-        senderRole: "worker",
-        senderId: t1Id,
-        content: "bun test",
-        meta: { status: "completed", tool: "shell", exitCode: 0, summary: "5 pass, 0 fail" },
-        taskId: t1Id,
-        createdAt: t0 + 120_000,
-      });
-      insertMessage(db, {
-        channelId: t1Ch,
-        kind: "text",
-        senderRole: "worker",
-        senderId: t1Id,
-        content: `已完成 **JWT Refresh Token Rotation** 实现并自动提交到隔离分支 \`${t1Branch}\`：
-
-### 改动要点
-1. 在 \`TokenPayload\` 新增 \`jti\` 与 \`fam\`（token family）字段。
-2. 实现 \`rotateRefreshToken()\`：旧 \`jti\` 仅允许消费一次；一旦检测到重放立即调用 \`revokeFamily()\` 吊销整条家族链。
-3. 在 \`tests/auth.test.ts\` 补充正常轮换、重放吊销、显式吊销 3 组关键用例。
-
-> 可直接在左侧 **待办 Inbox** 点击审阅真实 Git Diff，确认无误后批准合入 \`${INTEGRATION_BRANCH}\`。`,
-        createdAt: t0 + 150_000,
-      });
-      console.log(`[messages] seeded ${t1Ch}`);
-    }
-
-    // Task 2: human_active with REAL worktree (appears in Inbox as 待确认完成)
-    const t2Id = "t_demo_e2e_login";
-    const t2Slug = "e2e-login-matrix";
-    const t2Branch = `task/${t2Id}-${t2Slug}`;
-    const t2Ch = `ch_task_${t2Id}`;
-    const t2Exists = db.query("SELECT task_id FROM tasks WHERE task_id = ?").get(t2Id);
-
-    if (!t2Exists) {
-      ensureChannel(t2Ch, "task_chat", t2Slug, now - 25 * 60_000);
-      db.query(
-        `INSERT INTO tasks (
-          task_id, instance_id, channel_id, machine_id, slug, branch_name,
-          status, prep_step, brief, status_changed_at, created_at, updated_at
-        ) VALUES (?, 'inst_demo_qa', ?, 'local', ?, ?, 'preparing', 0, ?, ?, ?, ?)`
-      ).run(
-        t2Id,
-        t2Ch,
-        t2Slug,
-        t2Branch,
-        "编写登录接口边界用例矩阵 tests/login-matrix.test.ts，覆盖空账号、非法 Token、刷新重放提示与 401 状态码校验。",
-        now - 25 * 60_000,
-        now - 25 * 60_000,
-        now - 25 * 60_000
+export function getLoginCardStyle(viewportWidthPx: number): LoginCardStyle {
+  const isCompact = viewportWidthPx <= 430;
+  return {
+    borderRadiusPx: isCompact ? 16 : 20,
+    minTouchTargetPx: 44,
+    horizontalPaddingPx: isCompact ? 16 : 24,
+    maxWidthPx: isCompact ? 358 : 420,
+  };
+}
+`
       );
-
-      const prep2 = await nudgePrepare(db, transport, t2Id);
-      writeFileEnsureDir(
-        join(prep2.worktreePath, "tests/login-matrix.test.ts"),
+      writeEnsure(
+        join(wtPath, "tests/login-card.test.ts"),
         `import { describe, expect, test } from "bun:test";
-import { issueSession, verifyAccessToken } from "../src/auth.ts";
+import { getLoginCardStyle } from "../src/login-card.ts";
 
-describe("login boundary matrix", () => {
-  const cases = [
-    { name: "empty token", token: "", expectedValid: false },
-    { name: "malformed token", token: "not.a.jwt", expectedValid: false },
-    { name: "tampered signature", token: issueSession("u_qa").accessToken + "x", expectedValid: false },
-    { name: "valid access token", token: issueSession("u_qa").accessToken, expectedValid: true },
+describe("mobile login card layout", () => {
+  test("keeps >=44px touch target on 390px viewport", () => {
+    const style = getLoginCardStyle(390);
+    expect(style.minTouchTargetPx).toBeGreaterThanOrEqual(44);
+    expect(style.maxWidthPx).toBeLessThanOrEqual(390);
+    expect(style.borderRadiusPx).toBe(16);
+  });
+});
+`
+      );
+    },
+    "feat(ui): polish mobile login card radius and touch targets"
+  );
+
+  return { jwt, loginUi };
+}
+
+function ensureAuroraRepo() {
+  if (existsSync(join(AURORA_REPO, ".git"))) return;
+  mkdirSync(AURORA_REPO, { recursive: true });
+  git(AURORA_REPO, ["init", "-b", "main"]);
+  git(AURORA_REPO, ["config", "user.name", "Nudge Demo"]);
+  git(AURORA_REPO, ["config", "user.email", "demo@nudge.local"]);
+  writeEnsure(join(AURORA_REPO, "README.md"), "# 极光网关 (Aurora Gateway)\n\nAPI 网关限流与健康探针示例项目。\n");
+  writeEnsure(join(AURORA_REPO, "src/index.ts"), 'export const gatewayVersion = "0.1.0";\n');
+  git(AURORA_REPO, ["add", "-A"]);
+  git(AURORA_REPO, ["commit", "-m", "chore: init aurora gateway demo repo"]);
+}
+
+function ensureSkills() {
+  const guideDir = join(SKILLS_DIR, "nebula-guide");
+  const a11yDir = join(SKILLS_DIR, "ui-a11y-audit");
+  writeEnsure(
+    join(guideDir, "SKILL.md"),
+    "---\nname: nebula-guide\nversion: 1.0.0\n---\n# 星云工单研发规范\n- Access Token 15m，Refresh Token 7d + 家族重放吊销。\n- 所有改动须通过 `bun test`。\n"
+  );
+  writeEnsure(
+    join(a11yDir, "SKILL.md"),
+    "---\nname: ui-a11y-audit\nversion: 0.9.0\n---\n# 移动端与无障碍检查清单\n- 触控热区 >= 44px。\n- 对比度 WCAG AA >= 4.5:1。\n"
+  );
+  return { guideDir, a11yDir };
+}
+
+async function main() {
+  const nebulaDiff = ensureNebulaRepo();
+  ensureAuroraRepo();
+  const { guideDir, a11yDir } = ensureSkills();
+
+  const api = await createAuthedClient();
+
+  // 1. Projects (auto-creates bot_default + default instance + home session!)
+  const { projects } = await api.get<{ projects: Array<{ project_id: string }> }>("/api/projects");
+  const projIds = new Set(projects.map((p) => p.project_id));
+  if (!projIds.has(NEBULA_ID)) {
+    await api.post("/api/projects", {
+      project_id: NEBULA_ID,
+      display_name: "星云工单系统",
+      repo_path: NEBULA_REPO,
+      base_branch: "main",
+      integration_branch: `nudge/${NEBULA_ID}/integration`,
+    });
+    console.log("[project] created", NEBULA_ID);
+  }
+  if (!projIds.has(AURORA_ID)) {
+    await api.post("/api/projects", {
+      project_id: AURORA_ID,
+      display_name: "极光网关",
+      repo_path: AURORA_REPO,
+      base_branch: "main",
+      integration_branch: `nudge/${AURORA_ID}/integration`,
+    });
+    console.log("[project] created", AURORA_ID);
+  }
+
+  // 2. Bots & Instances
+  const { bots } = await api.get<{ bots: Array<{ bot_id: string }> }>("/api/bots");
+  const botIds = new Set(bots.map((b) => b.bot_id));
+  const botDefs = [
+    {
+      bot_id: "bot_dev",
+      display_name: "全栈开发 Dev",
+      role_title: "Engineer",
+      bio: "专注最小可审查 Diff、跨模块架构重构与单测闭环。",
+      avatar_color: "#1d4ed8",
+      default_provider_id: "opencode",
+      bot_card: "# 全栈开发 Dev\n\n- 专注最小可审查 Diff 与完整单测覆盖。\n- 遵循零兼容层原则，从根因彻底修复。\n",
+    },
+    {
+      bot_id: "bot_qa",
+      display_name: "质量测试 QA",
+      role_title: "QA",
+      bio: "负责边界回归、安全审计与端到端用例设计。",
+      avatar_color: "#0f766e",
+      default_provider_id: "codex",
+      bot_card: "# 质量测试 QA\n\n- 优先复现风险路径，再补齐可自动化验证的回归测试。\n",
+    },
+    {
+      bot_id: "bot_pm",
+      display_name: "产品经理 PM",
+      role_title: "Product Manager",
+      bio: "跨项目整理路线图、优先级与里程碑决策。",
+      avatar_color: "#6d28d9",
+      default_provider_id: "claude",
+      bot_card: "# 产品经理 PM\n\n- 在全局视角统筹多个项目的范围、节奏与风险。\n",
+    },
   ];
+  for (const b of botDefs) {
+    if (!botIds.has(b.bot_id)) {
+      await api.post("/api/bots", b);
+      console.log("[bot] created", b.bot_id);
+    }
+  }
 
-  for (const c of cases) {
-    test(c.name, () => {
-      const parsed = verifyAccessToken(c.token);
-      expect(Boolean(parsed)).toBe(c.expectedValid);
+  const { instances } = await api.get<{ instances: Array<{ instance_id: string }> }>("/api/instances");
+  const instIds = new Set(instances.map((i) => i.instance_id));
+  const instDefs = [
+    {
+      instance_id: "inst_nebula_dev",
+      bot_id: "bot_dev",
+      project_id: NEBULA_ID,
+      display_name: "Dev · 星云",
+      provider_id: "opencode",
+    },
+    {
+      instance_id: "inst_nebula_qa",
+      bot_id: "bot_qa",
+      project_id: NEBULA_ID,
+      display_name: "QA · 星云",
+      provider_id: "codex",
+    },
+    {
+      instance_id: "inst_aurora_dev",
+      bot_id: "bot_dev",
+      project_id: AURORA_ID,
+      display_name: "Dev · 极光",
+      provider_id: "claude",
+    },
+  ];
+  for (const inst of instDefs) {
+    if (!instIds.has(inst.instance_id)) {
+      await api.post("/api/instances", inst);
+      console.log("[instance] created", inst.instance_id);
+    }
+  }
+
+  // 3. Skills (1 approved + bound, 1 pending_review -> surfaces in Needs you)
+  const skillState = await api.get<{
+    skills: Array<{ skill_id: string; version: string; status: string }>;
+    bindings: Array<{ instance_id: string; skill_id: string }>;
+  }>("/api/skills");
+  if (!skillState.skills.some((s) => s.skill_id === "nebula-guide")) {
+    await api.post("/api/skills/import", {
+      sourceType: "local",
+      skillId: "nebula-guide",
+      version: "1.0.0",
+      name: "星云研发规范",
+      description: "鉴权协议约定、Refresh Token 家族吊销与测试基线",
+      sourceDir: guideDir,
+    });
+    await api.post("/api/skills/status", {
+      skillId: "nebula-guide",
+      version: "1.0.0",
+      status: "approved",
+    });
+    await api.post("/api/skills/bind-bot", {
+      botId: "bot_dev",
+      skillId: "nebula-guide",
+      skillVersion: "1.0.0",
+      scope: "both",
+    });
+    console.log("[skill] imported, approved & bound nebula-guide to bot_dev");
+  }
+  if (!skillState.skills.some((s) => s.skill_id === "ui-a11y-audit")) {
+    await api.post("/api/skills/import", {
+      sourceType: "local",
+      skillId: "ui-a11y-audit",
+      version: "0.9.0",
+      name: "移动端与无障碍审计",
+      description: "检查 44px 触控热区、对比度与键盘导航",
+      sourceDir: a11yDir,
+    });
+    console.log("[skill] imported ui-a11y-audit (pending_review)");
+  }
+
+  // 4. Memory SSOT docs & pending proposal
+  const { docs } = await api.get<{ docs: Array<{ scope: string; bot_id: string | null; project_id: string | null; rel_path: string; version: number }> }>("/api/memory/docs");
+  const hasDoc = (scope: string, botId: string | null, projectId: string | null, relPath: string) =>
+    docs.some((d) => d.scope === scope && d.bot_id === botId && d.project_id === projectId && d.rel_path === relPath);
+
+  if (!hasDoc("shared", null, null, "USER.md")) {
+    await api.post("/api/memory/docs", {
+      scope: "shared",
+      kind: "user_profile",
+      relPath: "USER.md",
+      title: "用户协作偏好",
+      content: "# 用户协作偏好\n\n- 沟通默认使用简洁中文。\n- 涉及鉴权与数据库变更须先展示真实 Diff 与测试结果再合并。\n- 优先在 Linux 常驻 Hub 上运行，Windows/macOS/iPhone 作为瘦客户端连接。\n",
     });
   }
-});
-`
-      );
+  if (!hasDoc("global", "bot_dev", null, "BOT_CARD.md")) {
+    await api.post("/api/memory/docs", {
+      scope: "global",
+      botId: "bot_dev",
+      kind: "bot_card",
+      relPath: "BOT_CARD.md",
+      title: "全栈开发 Dev · 角色卡",
+      content: "# 全栈开发 Dev\n\n- 专注最小可审查 Diff 与完整单测覆盖。\n- 遵循零兼容层原则，从根因彻底修复。\n",
+    });
+  }
+  if (!hasDoc("global", "bot_dev", null, "MEMORY.md")) {
+    await api.post("/api/memory/docs", {
+      scope: "global",
+      botId: "bot_dev",
+      kind: "memory",
+      relPath: "MEMORY.md",
+      title: "Dev 全局记忆",
+      content: "# Dev 全局工程原则\n\n- 跨项目统一使用 TypeScript 严格模式与 Bun 测试。\n- 禁止引入兼容包装层，修改契约须全链路同步。\n",
+    });
+  }
+  if (!hasDoc("global", "bot_pm", null, "MEMORY.md")) {
+    await api.post("/api/memory/docs", {
+      scope: "global",
+      botId: "bot_pm",
+      kind: "memory",
+      relPath: "MEMORY.md",
+      title: "PM 跨项目记忆",
+      content: "# 跨项目里程碑\n\n- 星云工单系统：优先上线 Refresh Token 轮换与移动端登录优化。\n- 极光网关：下个迭代推进限流与健康探针。\n",
+    });
+  }
+  if (!hasDoc("project", "bot_dev", NEBULA_ID, "MEMORY.md")) {
+    await api.post("/api/memory/docs", {
+      scope: "project",
+      botId: "bot_dev",
+      projectId: NEBULA_ID,
+      kind: "memory",
+      relPath: "MEMORY.md",
+      title: "星云工单开发记忆",
+      content: "# 星云工单系统 · MEMORY\n\n- 主分支：`main`\n- 鉴权文件：`src/auth.ts`\n- 基线单测：`bun test`\n",
+    });
+  }
+
+  const { proposals } = await api.get<{ proposals: Array<{ instance_id: string; status: string }> }>("/api/memory/proposals");
+  if (!proposals.some((p) => p.instance_id === "inst_nebula_dev" && p.status === "pending")) {
+    await api.post("/api/memory/proposals", {
+      instanceId: "inst_nebula_dev",
+      actionType: "update_memory",
+      diffPreview: "+ ## Refresh Token 轮换\n+ - 检测到旧 jti 重放时立即吊销整个 fam 家族",
+      changes: [
+        {
+          target_scope: "project",
+          target_path: "MEMORY.md",
+          kind: "memory",
+          title: "星云工单开发记忆",
+          base_version: 1,
+          proposed_body:
+            "# 星云工单系统 · MEMORY\n\n- 主分支：`main`\n- 鉴权文件：`src/auth.ts`\n- 基线单测：`bun test`\n\n## Refresh Token 轮换\n- 检测到旧 `jti` 重放时立即吊销整个 `fam` 家族。\n",
+        },
+      ],
+    });
+    console.log("[memory] created pending proposal");
+  }
+
+  // 5. Direct DB seed for rich Multi-Chat conversations, Tasks (real diff), and Tickets
+  const db = openDatabase(DB_PATH);
+  try {
+    const now = Date.now();
+    seedDefaultProviders(db, now);
+
+    const ensureSession = (
+      sessionId: string,
+      botId: string,
+      projectId: string | null,
+      instanceId: string | null,
+      title: string,
+      providerId: string,
+      model: string | null,
+      createdAt: number
+    ) => {
+      const exists = db.query("SELECT session_id FROM sessions WHERE session_id = ?").get(sessionId);
+      if (exists) return;
+      const channelId = `ch_${sessionId}`;
       db.query(
-        `UPDATE tasks SET
-          status = 'human_active',
-          human_intervened = 1,
-          runtime_id = NULL,
-          last_activity_at = ?,
-          status_changed_at = ?,
-          updated_at = ?
-         WHERE task_id = ?`
-      ).run(now - 10 * 60_000, now - 10 * 60_000, now - 10 * 60_000, t2Id);
-      console.log(`[task] prepared ${t2Id} -> human_active at ${prep2.worktreePath}`);
-    } else {
-      console.log(`[task] ${t2Id} already exists`);
-    }
-
-    if (countMessages(t2Ch) === 0) {
-      const t0 = now - 22 * 60_000;
-      insertMessage(db, {
-        channelId: t2Ch,
-        kind: "thought",
-        senderRole: "worker",
-        senderId: t2Id,
-        content: "先构造参数化测试矩阵覆盖空值、格式错误、签名篡改与正常访问令牌四类场景。",
-        createdAt: t0,
-      });
-      upsertToolCallMessage(db, {
-        channelId: t2Ch,
-        toolCallId: "tc_demo_t2_write_matrix",
-        senderRole: "worker",
-        senderId: t2Id,
-        content: "write_file tests/login-matrix.test.ts",
-        meta: { status: "completed", tool: "write_file", path: "tests/login-matrix.test.ts" },
-        taskId: t2Id,
-        createdAt: t0 + 30_000,
-      });
-      insertMessage(db, {
-        channelId: t2Ch,
-        kind: "text",
-        senderRole: "human",
-        senderId: "human:console",
-        content: "先保留当前 Worktree 给我人工确认一下，稍后我会补充一组多端并发登录的断言。",
-        delivery: "queued",
-        createdAt: t0 + 90_000,
-      });
-      insertMessage(db, {
-        channelId: t2Ch,
-        kind: "system",
-        senderRole: "system",
-        senderId: "hub",
-        content: "已进入人类接管状态（human_active）。可在决策收件箱点击「确认完成」自动提交改动并转入待审查队列。",
-        createdAt: t0 + 95_000,
-      });
-      console.log(`[messages] seeded ${t2Ch}`);
-    }
-
-    // Task 3: merged historical task
-    const t3Id = "t_demo_glass_tokens";
-    const t3Slug = "liquid-glass-tokens";
-    const t3Branch = `task/${t3Id}-${t3Slug}`;
-    const t3Ch = `ch_task_${t3Id}`;
-    const t3Exists = db.query("SELECT task_id FROM tasks WHERE task_id = ?").get(t3Id);
-
-    if (!t3Exists) {
-      ensureChannel(t3Ch, "task_chat", t3Slug, now - 6 * 60 * 60_000);
+        "INSERT OR IGNORE INTO channels (channel_id, type, title, status, created_at) VALUES (?, 'brain_chat', ?, 'open', ?)"
+      ).run(channelId, title, createdAt);
       db.query(
-        `INSERT INTO tasks (
-          task_id, instance_id, channel_id, machine_id, slug, branch_name,
-          status, prep_step, brief, diff_summary, resources_released_at,
-          status_changed_at, created_at, updated_at
-        ) VALUES (?, 'inst_demo_design', ?, 'local', ?, ?, 'merged', 4, ?, ?, ?, ?, ?, ?)`
-      ).run(
-        t3Id,
-        t3Ch,
-        t3Slug,
-        t3Branch,
-        "统一登录卡片的移动端液态玻璃视觉 Token（圆角 24px、backdrop-blur-xl、44px 触控热区）。",
-        "src/ui/LoginCard.tsx | 28 +++++++++++++++++++---------",
-        now - 5 * 60 * 60_000,
-        now - 5 * 60 * 60_000,
-        now - 6 * 60 * 60_000,
-        now - 5 * 60 * 60_000
-      );
-      console.log(`[task] created historical merged task ${t3Id}`);
-    } else {
-      console.log(`[task] ${t3Id} already exists`);
-    }
-
-    if (countMessages(t3Ch) === 0) {
-      const t0 = now - 5.5 * 60 * 60_000;
-      upsertToolCallMessage(db, {
-        channelId: t3Ch,
-        toolCallId: "tc_demo_t3_update_card",
-        senderRole: "worker",
-        senderId: t3Id,
-        content: "edit_file src/ui/LoginCard.tsx",
-        meta: { status: "completed", tool: "edit_file", path: "src/ui/LoginCard.tsx", added: 19, removed: 9 },
-        taskId: t3Id,
-        createdAt: t0,
-      });
-      insertMessage(db, {
-        channelId: t3Ch,
-        kind: "text",
-        senderRole: "worker",
-        senderId: t3Id,
-        content: `已统一 \`src/ui/LoginCard.tsx\` 的液态玻璃表面参数：
-- 圆角升级为 \`rounded-3xl\`，背景采用 \`bg-white/70 backdrop-blur-xl border-white/25\`。
-- 输入框与主按钮高度统一为 \`h-11\`（44px），错误提示补充 \`role="alert"\`。
-
-该任务已通过审阅并合入集成分支，Worktree 资源已释放。`,
-        createdAt: t0 + 30_000,
-      });
-      console.log(`[messages] seeded ${t3Ch}`);
-    }
-
-    // Brain Chat Histories (only if empty)
-    const brainChats: Array<{ channelId: string; botLabel: string; seedFn: () => void }> = [
-      {
-        channelId: "ch_inst_demo_pm",
-        botLabel: "inst_demo_pm",
-        seedFn: () => {
-          const t0 = now - 90 * 60_000;
-          insertMessage(db, {
-            channelId: "ch_inst_demo_pm",
-            kind: "text",
-            senderRole: "human",
-            senderId: "human:console",
-            content: "帮我拆解一下星云工单系统本周登录与鉴权模块的上线节奏。",
-            delivery: "n/a",
-            createdAt: t0,
-          });
-          insertMessage(db, {
-            channelId: "ch_inst_demo_pm",
-            kind: "thought",
-            senderRole: "brain",
-            senderId: "inst_demo_pm",
-            content: "需要结合设计规范确认、开发实现 Refresh Token 轮换以及 QA 边界用例回归三条线来排期。",
-            createdAt: t0 + 8_000,
-          });
-          upsertToolCallMessage(db, {
-            channelId: "ch_inst_demo_pm",
-            toolCallId: "tc_demo_pm_ticket",
-            senderRole: "brain",
-            senderId: "inst_demo_pm",
-            content: "request_help -> inst_demo_design (登录卡片移动端液态玻璃规范确认)",
-            meta: { status: "completed", tool: "request_help", ticketId: "tk_demo_design_spec" },
-            createdAt: t0 + 18_000,
-          });
-          insertMessage(db, {
-            channelId: "ch_inst_demo_pm",
-            kind: "text",
-            senderRole: "brain",
-            senderId: "inst_demo_pm",
-            content: `本周迭代拆分为 **3 个可独立合并的切片**：
-
-| 阶段 | 负责角色 | 产出物 | 当前状态 |
-| :--- | :--- | :--- | :--- |
-| 1. 视觉规范 | 设计 Design | \`liquid-glass-tokens\` | 已合入集成分支 |
-| 2. 鉴权改造 | 开发 Dev | \`jwt-refresh-rotation\` | 待审阅合并 |
-| 3. 边界测试 | 测试 QA | \`e2e-login-matrix\` | 人类接管待确认 |
-
-设计与产品之间的 \`tk_demo_design_spec\` 工单已闭环；开发侧合并后即可推进 QA 回归。`,
-            createdAt: t0 + 35_000,
-          });
-        },
-      },
-      {
-        channelId: "ch_inst_demo_dev",
-        botLabel: "inst_demo_dev",
-        seedFn: () => {
-          const t0 = now - 55 * 60_000;
-          insertMessage(db, {
-            channelId: "ch_inst_demo_dev",
-            kind: "text",
-            senderRole: "human",
-            senderId: "human:console",
-            content: "把 JWT Refresh Token Rotation 做起来，先遵守项目研发规范，改完给我审 Diff。",
-            delivery: "n/a",
-            createdAt: t0,
-          });
-          upsertToolCallMessage(db, {
-            channelId: "ch_inst_demo_dev",
-            toolCallId: "tc_demo_dev_skill",
-            senderRole: "brain",
-            senderId: "inst_demo_dev",
-            content: "skill_read nebula-project-guide@1.0.0",
-            meta: { status: "completed", tool: "skill_read", skillId: "nebula-project-guide" },
-            createdAt: t0 + 10_000,
-          });
-          upsertToolCallMessage(db, {
-            channelId: "ch_inst_demo_dev",
-            toolCallId: "tc_demo_dev_delegate",
-            senderRole: "brain",
-            senderId: "inst_demo_dev",
-            content: "delegate_task jwt-refresh-rotation",
-            meta: { status: "completed", tool: "delegate_task", taskId: "t_demo_jwt_refresh" },
-            createdAt: t0 + 25_000,
-          });
-          insertMessage(db, {
-            channelId: "ch_inst_demo_dev",
-            kind: "text",
-            senderRole: "brain",
-            senderId: "inst_demo_dev",
-            content: `收到，已按 \`nebula-project-guide\` 完成委派并跑通测试：
-
-- **子任务**：\`t_demo_jwt_refresh\`（分支 \`${t1Branch}\`）
-- **变更文件**：\`src/auth.ts\`、\`tests/auth.test.ts\`
-- **记忆提案**：已提交一份更新 \`MEMORY.md\` 的 \`/review\` 提案，等待你在收件箱批准写入。
-- **跨 Bot 协同**：已向测试同学发起非阻塞回归工单 \`tk_demo_qa_regress\`。`,
-            createdAt: t0 + 45_000,
-          });
-        },
-      },
-      {
-        channelId: "ch_inst_demo_qa",
-        botLabel: "inst_demo_qa",
-        seedFn: () => {
-          const t0 = now - 35 * 60_000;
-          insertMessage(db, {
-            channelId: "ch_inst_demo_qa",
-            kind: "text",
-            senderRole: "human",
-            senderId: "human:console",
-            content: "请提前准备登录接口和 Token 校验的回归用例矩阵。",
-            delivery: "n/a",
-            createdAt: t0,
-          });
-          upsertToolCallMessage(db, {
-            channelId: "ch_inst_demo_qa",
-            toolCallId: "tc_demo_qa_delegate",
-            senderRole: "brain",
-            senderId: "inst_demo_qa",
-            content: "delegate_task e2e-login-matrix",
-            meta: { status: "completed", tool: "delegate_task", taskId: "t_demo_e2e_login" },
-            createdAt: t0 + 15_000,
-          });
-          insertMessage(db, {
-            channelId: "ch_inst_demo_qa",
-            kind: "text",
-            senderRole: "brain",
-            senderId: "inst_demo_qa",
-            content: `已创建隔离测试任务 \`t_demo_e2e_login\`，初版 \`tests/login-matrix.test.ts\` 覆盖：
-1. 空 Token 拒绝
-2. 非法格式（\`not.a.jwt\`）拒绝
-3. 签名篡改拦截
-4. 合法 Access Token 放行
-
-当前任务处于 \`human_active\`，等你确认补充用例后即可提交审查。`,
-            createdAt: t0 + 30_000,
-          });
-        },
-      },
-      {
-        channelId: "ch_inst_demo_design",
-        botLabel: "inst_demo_design",
-        seedFn: () => {
-          const t0 = now - 6 * 60 * 60_000;
-          insertMessage(db, {
-            channelId: "ch_inst_demo_design",
-            kind: "text",
-            senderRole: "human",
-            senderId: "human:console",
-            content: "登录卡片的移动端液态玻璃规范确认好了吗？",
-            delivery: "n/a",
-            createdAt: t0,
-          });
-          insertMessage(db, {
-            channelId: "ch_inst_demo_design",
-            kind: "thought",
-            senderRole: "brain",
-            senderId: "inst_demo_design",
-            content: "对照星云项目 UI Token，同时预留无障碍对比度和 44px 热区标准。",
-            createdAt: t0 + 10_000,
-          });
-          insertMessage(db, {
-            channelId: "ch_inst_demo_design",
-            kind: "text",
-            senderRole: "brain",
-            senderId: "inst_demo_design",
-            content: `已确认并落地 \`t_demo_glass_tokens\`（已合并）：
-- 容器圆角：\`rounded-3xl\`
-- 玻璃层：\`bg-white/70 backdrop-blur-xl border border-white/25\`
-- 触控热区：输入框与按钮均固定 \`h-11\`（44px）
-
-另外建议审批新导入的 **无障碍与移动端适配审计** Skill（\`ui-a11y-audit@0.9.0\`），以便后续 UI 改版自动做对比度与底栏可读性自检。`,
-            createdAt: t0 + 25_000,
-          });
-        },
-      },
-    ];
-
-    for (const chat of brainChats) {
-      if (countMessages(chat.channelId) === 0) {
-        chat.seedFn();
-        console.log(`[messages] seeded brain chat ${chat.channelId}`);
-      }
-    }
-
-    // 2 Cross-Bot Tickets
-    const ensureTicket = (tk: {
-      ticket_id: string;
-      from_instance_id: string;
-      to_instance_id: string;
-      blocking: number;
-      title: string;
-      details: string;
-      result: string | null;
-      status: "open" | "resolved";
-      created_at: number;
-      updated_at: number;
-      messages: Array<{ senderRole: "brain" | "system"; senderId: string; content: string }>;
-    }) => {
-      const chId = `ch_ticket_${tk.ticket_id}`;
-      const existing = db.query("SELECT ticket_id FROM tickets WHERE ticket_id = ?").get(tk.ticket_id);
-      if (!existing) {
-        ensureChannel(chId, "ticket", tk.title, tk.created_at);
-        db.query(
-          `INSERT INTO tickets (
-            ticket_id, channel_id, from_instance_id, to_instance_id, blocking,
-            title, details, result, status, timeout_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`
-        ).run(
-          tk.ticket_id,
-          chId,
-          tk.from_instance_id,
-          tk.to_instance_id,
-          tk.blocking,
-          tk.title,
-          tk.details,
-          tk.result,
-          tk.status,
-          tk.created_at,
-          tk.updated_at
-        );
-        console.log(`[ticket] created ${tk.ticket_id} (${tk.status})`);
-      } else {
-        console.log(`[ticket] ${tk.ticket_id} already exists`);
-      }
-
-      if (countMessages(chId) === 0) {
-        tk.messages.forEach((m, idx) => {
-          insertMessage(db, {
-            channelId: chId,
-            kind: m.senderRole === "system" ? "system" : "text",
-            senderRole: m.senderRole,
-            senderId: m.senderId,
-            content: m.content,
-            createdAt: tk.created_at + idx * 15_000,
-          });
-        });
-      }
+        `INSERT INTO sessions (session_id, bot_id, project_id, instance_id, channel_id, kind, title, provider_id, model, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'chat', ?, ?, ?, 'idle', ?, ?)`
+      ).run(sessionId, botId, projectId, instanceId, channelId, title, providerId, model, createdAt, createdAt);
     };
 
-    ensureTicket({
-      ticket_id: "tk_demo_design_spec",
-      from_instance_id: "inst_demo_pm",
-      to_instance_id: "inst_demo_design",
-      blocking: 1,
-      title: "登录卡片移动端液态玻璃规范确认",
-      details: "请确认 LoginCard 在 390px 宽度下的圆角、模糊度、错误提示样式及最小按钮高度。",
-      result: "已统一为 rounded-3xl + bg-white/70 backdrop-blur-xl + h-11 触控高度，并通过 t_demo_glass_tokens 合并。",
-      status: "resolved",
-      created_at: now - 6 * 60 * 60_000,
-      updated_at: now - 5 * 60 * 60_000,
-      messages: [
-        {
-          senderRole: "brain",
-          senderId: "inst_demo_pm",
-          content: "发起协同工单：请确认登录卡片移动端液态玻璃视觉 Token。",
-        },
-        {
-          senderRole: "brain",
-          senderId: "inst_demo_design",
-          content: "已确认并完成实现，错误提示补充 role=\"alert\"，改动已合入集成分支。",
-        },
-      ],
+    const devHome = db
+      .query("SELECT session_id, channel_id FROM sessions WHERE instance_id = 'inst_nebula_dev' AND kind = 'home'")
+      .get() as { session_id: string; channel_id: string };
+
+    // Extra concurrent chats on the SAME bot/project with different providers, plus a global chat!
+    ensureSession("sess_demo_codex", "bot_dev", NEBULA_ID, "inst_nebula_dev", "鉴权安全审查", "codex", "gpt-5.3", now - 20 * 60_000);
+    ensureSession("sess_demo_claude", "bot_dev", NEBULA_ID, "inst_nebula_dev", "重构讨论", "claude", "claude-sonnet-4", now - 10 * 60_000);
+    ensureSession("sess_demo_pm_global", "bot_pm", null, null, "跨项目路线图讨论", "claude", "claude-sonnet-4", now - 12 * 60_000);
+
+    const msgCount = (ch: string) =>
+      (db.query("SELECT COUNT(*) AS c FROM messages WHERE channel_id = ?").get(ch) as { c: number }).c;
+
+    if (msgCount(devHome.channel_id) === 0) {
+      insertMessage(db, {
+        channelId: devHome.channel_id,
+        senderRole: "human",
+        senderId: "human:console",
+        content: "帮我给星云工单系统加上 Refresh Token 轮换和重放检测，并补齐单测。",
+        createdAt: now - 40 * 60_000,
+      });
+      insertMessage(db, {
+        channelId: devHome.channel_id,
+        kind: "thought",
+        senderRole: "brain",
+        senderId: devHome.session_id,
+        content: "先查阅 src/auth.ts 的现状，然后派发一个 codex Worker 在隔离分支实现 jti + fam 轮换。",
+        createdAt: now - 39 * 60_000,
+      });
+      upsertToolCallMessage(db, {
+        channelId: devHome.channel_id,
+        toolCallId: "tc_demo_delegate_1",
+        senderRole: "brain",
+        senderId: devHome.session_id,
+        content: "delegate_task (jwt-refresh-rotation)",
+        meta: { status: "completed", provider_id: "codex" },
+        createdAt: now - 38 * 60_000,
+      });
+      insertMessage(db, {
+        channelId: devHome.channel_id,
+        kind: "system",
+        senderRole: "system",
+        senderId: "hub",
+        content: "已从 opencode 切换至 codex (gpt-5.3)",
+        meta: { event: "provider_switched", fromProviderId: "opencode", toProviderId: "codex" },
+        createdAt: now - 35 * 60_000,
+      });
+      insertMessage(db, {
+        channelId: devHome.channel_id,
+        senderRole: "brain",
+        senderId: devHome.session_id,
+        content:
+          "已派发 `jwt-refresh-rotation` 子任务（**waiting_review**），改动包含：\n\n1. 在 `src/auth.ts` 新增 `rotateRefreshToken()` 与 `fam` 家族重放吊销；\n2. 在 `tests/auth.test.ts` 新增重放攻击单测。\n\n请直接在右侧 **Diff** Tab 审查并点击「合并并清理」。",
+        createdAt: now - 34 * 60_000,
+      });
+    }
+
+    if (msgCount("ch_sess_demo_codex") === 0) {
+      insertMessage(db, {
+        channelId: "ch_sess_demo_codex",
+        senderRole: "human",
+        senderId: "human:console",
+        content: "用 Codex 独立会话帮我审查一下 JWT 签名校验有没有时序攻击风险。",
+        createdAt: now - 19 * 60_000,
+      });
+      insertMessage(db, {
+        channelId: "ch_sess_demo_codex",
+        senderRole: "brain",
+        senderId: "sess_demo_codex",
+        content: "已检查 `verifyToken()`：目前使用了 `timingSafeEqual`，长度不相等时提前返回。建议补充 base64url 解码异常处理。",
+        createdAt: now - 18 * 60_000,
+      });
+    }
+
+    if (msgCount("ch_sess_demo_pm_global") === 0) {
+      insertMessage(db, {
+        channelId: "ch_sess_demo_pm_global",
+        senderRole: "human",
+        senderId: "human:console",
+        content: "帮我对比一下星云工单系统和极光网关本周的优先级。",
+        createdAt: now - 12 * 60_000,
+      });
+      insertMessage(db, {
+        channelId: "ch_sess_demo_pm_global",
+        senderRole: "brain",
+        senderId: "sess_demo_pm_global",
+        content:
+          "当前为**全局会话**（不绑定特定仓库，仅加载共享与全局记忆）：\n\n1. **星云工单系统**：优先完成 `jwt-refresh-rotation` 审阅与合并；\n2. **极光网关**：等鉴权收尾后，再新开绑定极光仓库的会话推进限流与健康探针。",
+        createdAt: now - 11 * 60_000,
+      });
+    }
+
+    // Tasks across diverse statuses (never insert as 'queued' so live daemon doesn't try to spawn them)
+    const ensureTask = (row: {
+      task_id: string;
+      instance_id: string;
+      origin_session_id: string;
+      provider_id: string;
+      model: string;
+      slug: string;
+      branch_name: string;
+      worktree_path?: string | null;
+      status: string;
+      brief: string;
+      base_sha?: string | null;
+      head_sha?: string | null;
+      diff_summary?: string | null;
+      error_message?: string | null;
+      tool_call_count?: number;
+      human_intervened?: number;
+      updated_at: number;
+    }) => {
+      const existing = db
+        .query("SELECT status, worktree_path FROM tasks WHERE task_id = ?")
+        .get(row.task_id) as { status: string; worktree_path: string | null } | null;
+      if (existing) {
+        if (
+          existing.status !== "merged" &&
+          existing.status !== "cancelled" &&
+          row.worktree_path &&
+          (!existing.worktree_path || !existsSync(existing.worktree_path))
+        ) {
+          db.query(
+            `UPDATE tasks SET
+              worktree_path = ?,
+              base_sha = COALESCE(base_sha, ?),
+              head_sha = COALESCE(head_sha, ?),
+              diff_summary = COALESCE(diff_summary, ?),
+              updated_at = ?
+             WHERE task_id = ?`
+          ).run(
+            row.worktree_path,
+            row.base_sha ?? null,
+            row.head_sha ?? null,
+            row.diff_summary ?? null,
+            Date.now(),
+            row.task_id
+          );
+          console.log("[seed] repaired worktree_path for", row.task_id, "->", row.worktree_path);
+        }
+        return;
+      }
+      const chId = `ch_task_${row.task_id}`;
+      db.query(
+        "INSERT OR IGNORE INTO channels (channel_id, type, title, status, created_at) VALUES (?, 'task_chat', ?, 'open', ?)"
+      ).run(chId, row.slug, row.updated_at);
+      db.query(
+        `INSERT INTO tasks (
+          task_id, instance_id, origin_session_id, channel_id, machine_id,
+          provider_id, model, slug, branch_name, worktree_path, base_sha, head_sha,
+          status, brief, diff_summary, error_message, tool_call_count, human_intervened,
+          status_changed_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'local', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        row.task_id,
+        row.instance_id,
+        row.origin_session_id,
+        chId,
+        row.provider_id,
+        row.model,
+        row.slug,
+        row.branch_name,
+        row.worktree_path ?? null,
+        row.base_sha ?? null,
+        row.head_sha ?? null,
+        row.status,
+        row.brief,
+        row.diff_summary ?? null,
+        row.error_message ?? null,
+        row.tool_call_count ?? 0,
+        row.human_intervened ?? 0,
+        row.updated_at,
+        row.updated_at,
+        row.updated_at
+      );
+    };
+
+    ensureTask({
+      task_id: "t_demo_jwt_rot",
+      instance_id: "inst_nebula_dev",
+      origin_session_id: devHome.session_id,
+      provider_id: "codex",
+      model: "gpt-5.3",
+      slug: "jwt-refresh-rotation",
+      branch_name: "task/t_demo_jwt_rot-jwt-refresh-rotation",
+      worktree_path: nebulaDiff.jwt.worktreePath,
+      status: "waiting_review",
+      brief: "实现 JWT Refresh Token 一次性轮换与重放家族吊销，并补齐单测。",
+      base_sha: nebulaDiff.jwt.baseSha,
+      head_sha: nebulaDiff.jwt.headSha,
+      diff_summary: nebulaDiff.jwt.diffStat,
+      tool_call_count: 14,
+      updated_at: now - 15 * 60_000,
     });
 
-    ensureTicket({
-      ticket_id: "tk_demo_qa_regress",
-      from_instance_id: "inst_demo_dev",
-      to_instance_id: "inst_demo_qa",
-      blocking: 0, // Non-blocking so inst_demo_dev stays idle & chattable
-      title: "JWT Refresh Rotation 边界用例回归验证",
-      details: "t_demo_jwt_refresh 合入前，请重点评估重放攻击吊销整个 family 与过期 refresh token 的回归用例覆盖面。",
-      result: null,
-      status: "open",
-      created_at: now - 20 * 60_000,
-      updated_at: now - 20 * 60_000,
-      messages: [
-        {
-          senderRole: "brain",
-          senderId: "inst_demo_dev",
-          content: "已提交 JWT Refresh Rotation 实现（t_demo_jwt_refresh），请帮忙跟进边界回归用例评估（非阻塞）。",
-        },
-        {
-          senderRole: "system",
-          senderId: "hub",
-          content: "工单状态：open（非阻塞，发送方开发实例保持 idle 可随时对话）。",
-        },
-      ],
+    ensureTask({
+      task_id: "t_demo_login_ui",
+      instance_id: "inst_nebula_dev",
+      origin_session_id: "sess_demo_codex",
+      provider_id: "claude",
+      model: "claude-sonnet-4",
+      slug: "mobile-login-polish",
+      branch_name: "task/t_demo_login_ui-mobile-login-polish",
+      worktree_path: nebulaDiff.loginUi.worktreePath,
+      status: "human_active",
+      brief: "优化 iPhone 390px 窄屏登录卡片圆角与触控热区。",
+      base_sha: nebulaDiff.loginUi.baseSha,
+      head_sha: nebulaDiff.loginUi.headSha,
+      diff_summary: nebulaDiff.loginUi.diffStat,
+      tool_call_count: 7,
+      human_intervened: 1,
+      updated_at: now - 8 * 60_000,
     });
+
+    ensureTask({
+      task_id: "t_demo_e2e_guard",
+      instance_id: "inst_nebula_qa",
+      origin_session_id: (
+        db.query("SELECT session_id FROM sessions WHERE instance_id = 'inst_nebula_qa' AND kind = 'home'").get() as {
+          session_id: string;
+        }
+      ).session_id,
+      provider_id: "opencode",
+      model: "opencode-go/deepseek-v4.1-flash",
+      slug: "replay-e2e-suite",
+      branch_name: "task/t_demo_e2e_guard-replay-e2e-suite",
+      status: "paused_guardrail",
+      brief: "补充重放攻击 E2E 回归测试。",
+      error_message: "触发活跃死循环护栏：工具调用次数 81 超过上限 80",
+      tool_call_count: 81,
+      updated_at: now - 5 * 60_000,
+    });
+
+    // Seed worker chat messages for t_demo_jwt_rot
+    if (msgCount("ch_task_t_demo_jwt_rot") === 0) {
+      upsertToolCallMessage(db, {
+        channelId: "ch_task_t_demo_jwt_rot",
+        toolCallId: "tc_w1",
+        senderRole: "worker",
+        senderId: "t_demo_jwt_rot",
+        content: "Edit src/auth.ts",
+        meta: { status: "completed" },
+        createdAt: now - 18 * 60_000,
+      });
+      upsertToolCallMessage(db, {
+        channelId: "ch_task_t_demo_jwt_rot",
+        toolCallId: "tc_w2",
+        senderRole: "worker",
+        senderId: "t_demo_jwt_rot",
+        content: "Run bun test",
+        meta: { status: "completed", exitCode: 0 },
+        createdAt: now - 16 * 60_000,
+      });
+      insertMessage(db, {
+        channelId: "ch_task_t_demo_jwt_rot",
+        senderRole: "worker",
+        senderId: "t_demo_jwt_rot",
+        content: "已完成 `rotateRefreshToken` 实现并新增家族重放吊销单测，`bun test` 2/2 通过，已进入待审阅。",
+        createdAt: now - 15 * 60_000,
+      });
+    }
+
+    // Seed a cross-bot ticket
+    if (!db.query("SELECT ticket_id FROM tickets WHERE ticket_id = 'tk_demo_1'").get()) {
+      db.query(
+        "INSERT OR IGNORE INTO channels (channel_id, type, title, status, created_at) VALUES ('ch_tk_demo_1', 'ticket', '确认 Refresh Token 过期时间', 'open', ?)"
+      ).run(now - 12 * 60_000);
+      db.query(
+        `INSERT INTO tickets (ticket_id, channel_id, from_instance_id, to_instance_id, blocking, title, details, status, timeout_at, created_at, updated_at)
+         VALUES ('tk_demo_1', 'ch_tk_demo_1', 'inst_nebula_qa', 'inst_nebula_dev', 0, '确认 Refresh Token 过期时间与重放日志字段', 'QA 编写回归用例前需确认是否返回 error_code=TOKEN_FAMILY_REVOKED。', 'open', ?, ?, ?)`
+      ).run(now + 30 * 60_000, now - 12 * 60_000, now - 12 * 60_000);
+    }
+
+    // Seed a pending permission request (shows in Needs you)
+    if (!db.query("SELECT request_id FROM permission_requests WHERE request_id = 'perm_demo_1'").get()) {
+      db.query(
+        `INSERT INTO permission_requests (request_id, channel_id, task_id, instance_id, tool_name, detail, status, created_at)
+         VALUES ('perm_demo_1', 'ch_task_t_demo_login_ui', 't_demo_login_ui', 'inst_nebula_dev', 'bash: git push origin task/mobile-login-polish', '{}', 'pending', ?)`
+      ).run(now - 4 * 60_000);
+    }
+
+    console.log("[seed] v6 demo data ready!");
   } finally {
     db.close();
   }
 }
 
-async function verifyViaApi(api: ApiClient) {
-  const [projects, bots, tree, inbox, diff, skills, memoryDocs, memoryProposals, tickets] =
-    await Promise.all([
-      api.get<{ projects: unknown[] }>("/api/projects"),
-      api.get<{ bots: unknown[] }>("/api/bots"),
-      api.get<{ tree: Array<{ instance_id: string; status: string; tasks: unknown[] }>; inboxCount: number }>("/api/tree"),
-      api.get<{ items: Array<{ item_type: string; ref_id: string; priority: number }> }>("/api/inbox"),
-      api.get<{ baseSha: string; headSha: string; stat: string; diff: string }>("/api/tasks/t_demo_jwt_refresh/diff"),
-      api.get<{ skills: unknown[]; bindings: unknown[] }>("/api/skills"),
-      api.get<{ docs: unknown[] }>("/api/memory/docs"),
-      api.get<{ proposals: unknown[] }>("/api/memory/proposals"),
-      api.get<{ tickets: unknown[] }>("/api/tickets"),
-    ]);
-
-  console.log("\n=== Live Hub Verification ===");
-  console.log(`projects: ${projects.projects.length}`);
-  console.log(`bots: ${bots.bots.length}`);
-  console.log(
-    `instances: ${tree.tree.length} (${tree.tree.map((i) => `${i.instance_id}:${i.status}:${i.tasks.length}t`).join(", ")})`
-  );
-  console.log(`skills: ${skills.skills.length} (bindings: ${skills.bindings.length})`);
-  console.log(`memory_docs: ${memoryDocs.docs.length}, memory_proposals: ${memoryProposals.proposals.length}`);
-  console.log(`tickets: ${tickets.tickets.length}`);
-  console.log(`inbox (${tree.inboxCount}):`);
-  for (const item of inbox.items) {
-    console.log(`  - [p${item.priority}] ${item.item_type} :: ${item.ref_id}`);
-  }
-  console.log(`diff t_demo_jwt_refresh (${diff.baseSha.slice(0, 7)}..${diff.headSha.slice(0, 7)}):`);
-  console.log(`  stat:\n${diff.stat.trim().split("\n").map((l) => `    ${l}`).join("\n")}`);
-  console.log(`  diff bytes: ${diff.diff.length}`);
-}
-
-async function main() {
-  ensureDemoRepo();
-  const api = await createAuthedClient();
-  await seedViaApi(api);
-  await seedViaDatabase();
-  await verifyViaApi(api);
-}
-
-main().catch((err) => {
-  console.error("[seed-demo] failed:", err);
-  process.exit(1);
-});
+await main();

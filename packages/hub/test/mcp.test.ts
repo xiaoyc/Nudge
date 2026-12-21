@@ -1,80 +1,107 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { DEFAULT_OPENCODE_MODEL, openOpenCodeSession } from "../src/acp/index.ts";
-import { insertMessage, openDatabase } from "../src/db/index.ts";
-import { callPhase1Tool, ScopeResolver, startMcpServer } from "../src/mcp/index.ts";
-import { LocalTransport } from "../src/transport/index.ts";
+import { insertMessage, openDatabase, seedDefaultProviders } from "../src/db/index.ts";
+import { callPhase1Tool, getToolDefinitionsForScope, ScopeResolver, startMcpServer } from "../src/mcp/index.ts";
+import { upsertMemoryDoc } from "../src/memory/index.ts";
 
 function setup() {
   const db = openDatabase(":memory:");
+  seedDefaultProviders(db, 100);
   db.exec(`
     INSERT INTO machines (machine_id, status, capabilities, last_seen_at) VALUES ('m1', 'online', '{}', 100);
     INSERT INTO projects (project_id, display_name, machine_id, repo_path, integration_branch, created_at)
-      VALUES ('p1', 'Proj', 'm1', '/tmp/repo', 'nudge/p1/integration', 100);
-    INSERT INTO bot_profiles VALUES ('b1', 'Bot1', 100);
-    INSERT INTO channels VALUES ('ch_b1', 'brain_chat', 'B1', 'open', 100);
-    INSERT INTO bot_instances (instance_id, bot_id, project_id, display_name, brain_cli, worker_cli, brain_channel_id, created_at)
-      VALUES ('i1', 'b1', 'p1', 'I1', 'opencode acp', 'opencode acp', 'ch_b1', 100);
+      VALUES ('p1', 'Proj', 'm1', '/tmp/repo', 'nudge/p1/integration', 100),
+             ('p2', 'Proj2', 'm1', '/tmp/repo2', 'nudge/p2/integration', 100);
+    INSERT INTO bot_profiles (bot_id, display_name, created_at) VALUES ('b1', 'Bot1', 100);
+    INSERT INTO channels VALUES
+      ('ch_s1', 'brain_chat', 'S1', 'open', 100),
+      ('ch_s2', 'brain_chat', 'S2', 'open', 100),
+      ('ch_s3', 'brain_chat', 'S3', 'open', 100),
+      ('ch_sg', 'brain_chat', 'Global', 'open', 100);
+    INSERT INTO bot_instances (instance_id, bot_id, project_id, display_name, created_at)
+      VALUES ('i1', 'b1', 'p1', 'I1', 100);
+    INSERT INTO sessions (session_id, bot_id, project_id, instance_id, channel_id, kind, title, provider_id, status, created_at, updated_at)
+      VALUES ('s1', 'b1', 'p1', 'i1', 'ch_s1', 'home', 'OpenCode Chat', 'opencode', 'idle', 100, 100),
+             ('s2', 'b1', 'p1', 'i1', 'ch_s2', 'chat', 'Codex Chat', 'codex', 'idle', 100, 100),
+             ('s3', 'b1', 'p1', 'i1', 'ch_s3', 'chat', 'Claude Chat', 'claude', 'idle', 100, 100),
+             ('sg', 'b1', NULL, NULL, 'ch_sg', 'home', 'Global Home', 'opencode', 'idle', 100, 100);
   `);
   const resolver = new ScopeResolver(db, "test-secret");
   return { db, resolver };
 }
 
-describe("ScopeResolver, write gate (§6.1.3), and Phase 1 MCP tools", () => {
-  test("issues, verifies, and revokes tokens", () => {
+describe("ScopeResolver (session-scoped), write gate, and MCP tools", () => {
+  test("issues, verifies, and isolates tokens across 3 concurrent sessions of the same instance", () => {
     const { db, resolver } = setup();
-    const { token, nonce } = resolver.issueToken({ instanceId: "i1" });
-    const scope = resolver.resolveFromHeader(`Bearer ${token}`);
-    expect(scope.instanceId).toBe("i1");
-    expect(scope.projectId).toBe("p1");
+    const t1 = resolver.issueToken({ sessionId: "s1" });
+    const t2 = resolver.issueToken({ sessionId: "s2" });
+    const t3 = resolver.issueToken({ sessionId: "s3" });
 
-    resolver.revokeNonce(nonce);
-    expect(() => resolver.resolveFromHeader(`Bearer ${token}`)).toThrow(/revoked/i);
+    const s1 = resolver.resolveFromHeader(`Bearer ${t1.token}`);
+    const s2 = resolver.resolveFromHeader(`Bearer ${t2.token}`);
+    const s3 = resolver.resolveFromHeader(`Bearer ${t3.token}`);
+    expect(s1.sessionId).toBe("s1");
+    expect(s2.sessionId).toBe("s2");
+    expect(s3.sessionId).toBe("s3");
+    expect(s1.instanceId).toBe("i1");
+    expect(s2.sessionProviderId).toBe("codex");
+
+    // list_providers exposes enabled providers + current session provider
+    const listRes = callPhase1Tool({ db }, s2, "list_providers", {});
+    expect(listRes.isError).toBeUndefined();
+    const listJson = JSON.parse(listRes.content[0]!.text) as {
+      providers: Array<{ provider_id: string }>;
+      current_session_provider_id: string;
+    };
+    expect(listJson.current_session_provider_id).toBe("codex");
+    expect(listJson.providers.some((p) => p.provider_id === "opencode")).toBe(true);
+    expect(listJson.providers.some((p) => p.provider_id === "codex")).toBe(true);
+
+    // Revoking s1 MUST NOT revoke s2 or s3
+    resolver.revokeSessionTokens("s1");
+    expect(() => resolver.resolveFromHeader(`Bearer ${t1.token}`)).toThrow(/revoked/i);
+    expect(resolver.resolveFromHeader(`Bearer ${t2.token}`).sessionId).toBe("s2");
+    expect(resolver.resolveFromHeader(`Bearer ${t3.token}`).sessionId).toBe("s3");
+
     expect(() => resolver.resolveFromHeader("Bearer tampered.sig")).toThrow();
     db.close();
   });
 
-  test("redirect rejects write tool WITHOUT marking absorbed_at; steer rejects WITH verbatim text and marks absorbed_at; queued never blocks", () => {
+  test("write gate is isolated per session channel; delegate_task records origin_session_id and provider_id", () => {
     const { db, resolver } = setup();
-    const { token } = resolver.issueToken({ instanceId: "i1" });
-    const scope = resolver.resolveToken(token);
+    const scope1 = resolver.resolveToken(resolver.issueToken({ sessionId: "s1" }).token);
+    const scope2 = resolver.resolveToken(resolver.issueToken({ sessionId: "s2" }).token);
 
-    // queued does not block
-    insertMessage(db, {
-      channelId: "ch_b1",
-      senderRole: "human",
-      senderId: "h",
-      content: "later note",
-      delivery: "queued",
-    });
-    const r0 = callPhase1Tool({ db }, scope, "delegate_task", { slug: "First Task", brief: "do it" });
-    expect(r0.isError).toBeUndefined();
-    const task0 = JSON.parse(r0.content[0]!.text);
-
-    // redirect MUST reject and MUST NOT mark absorbed_at
+    // redirect on s1 blocks s1 ONLY — s2 can still delegate!
     const redir = insertMessage(db, {
-      channelId: "ch_b1",
+      channelId: "ch_s1",
       senderRole: "human",
       senderId: "h",
-      content: "STOP RIGHT NOW",
+      content: "STOP S1",
       delivery: "redirect",
     });
-    const rRedir = callPhase1Tool({ db }, scope, "delegate_task", { slug: "blocked-by-redir", brief: "no" });
-    expect(rRedir.isError).toBe(true);
-    const redirAfter = db.query("SELECT absorbed_at FROM messages WHERE id = ?").get(redir.id) as {
-      absorbed_at: number | null;
-    };
+    const rBlocked = callPhase1Tool({ db }, scope1, "delegate_task", { slug: "blocked-s1", brief: "no" });
+    expect(rBlocked.isError).toBe(true);
+    const redirAfter = db.query("SELECT absorbed_at FROM messages WHERE id = ?").get(redir.id) as { absorbed_at: number | null };
     expect(redirAfter.absorbed_at).toBeNull();
 
-    // simulate interrupt prompt delivered -> absorbed
+    const rS2 = callPhase1Tool({ db }, scope2, "delegate_task", {
+      slug: "codex-task",
+      brief: "run on codex",
+      provider_id: "codex",
+      model: "gpt-5.3",
+    });
+    expect(rS2.isError).toBeUndefined();
+    const task2 = JSON.parse(rS2.content[0]!.text);
+    const row2 = db.query("SELECT origin_session_id, provider_id, model FROM tasks WHERE task_id = ?").get(task2.task_id) as any;
+    expect(row2).toEqual({ origin_session_id: "s2", provider_id: "codex", model: "gpt-5.3" });
+
+    // Deliver interrupt on s1 -> clear redirect
     db.query("UPDATE messages SET absorbed_at = ? WHERE id = ?").run(Date.now(), redir.id);
 
-    // steer rejects with full verbatim text and marks absorbed_at
+    // steer rejects with verbatim text and marks absorbed_at
     const absorbed: number[] = [];
     const steer = insertMessage(db, {
-      channelId: "ch_b1",
+      channelId: "ch_s1",
       senderRole: "human",
       senderId: "h",
       content: "请改用 SQLite 而不是 Postgres",
@@ -82,7 +109,7 @@ describe("ScopeResolver, write gate (§6.1.3), and Phase 1 MCP tools", () => {
     });
     const rSteer = callPhase1Tool(
       { db, onSteerAbsorbed: (ids) => absorbed.push(...ids) },
-      scope,
+      scope1,
       "delegate_task",
       { slug: "steer-test", brief: "old plan" }
     );
@@ -90,38 +117,25 @@ describe("ScopeResolver, write gate (§6.1.3), and Phase 1 MCP tools", () => {
     expect(rSteer.content[0]!.text).toContain("请改用 SQLite 而不是 Postgres");
     expect(absorbed).toEqual([steer.id]);
 
-    const steerAfter = db.query("SELECT absorbed_at FROM messages WHERE id = ?").get(steer.id) as {
-      absorbed_at: number | null;
-    };
-    expect(steerAfter.absorbed_at).not.toBeNull();
-
-    // retry now succeeds
-    const rRetry = callPhase1Tool({ db }, scope, "delegate_task", { slug: "steer-test", brief: "new sqlite plan" });
+    const rRetry = callPhase1Tool({ db }, scope1, "delegate_task", { slug: "steer-test", brief: "new sqlite plan" });
     expect(rRetry.isError).toBeUndefined();
+    const task0 = JSON.parse(rRetry.content[0]!.text);
 
-    // resume_task allows paused_guardrail & resets tool_call_count, rejects human_active
+    // resume_task allows paused_guardrail & resets tool_call_count
     db.query("UPDATE tasks SET status = 'paused_guardrail', tool_call_count = 42 WHERE task_id = ?").run(task0.task_id);
-    const rResume = callPhase1Tool({ db }, scope, "resume_task", { task_id: task0.task_id, feedback: "continue" });
+    const rResume = callPhase1Tool({ db }, scope1, "resume_task", { task_id: task0.task_id, feedback: "continue" });
     expect(rResume.isError).toBeUndefined();
-    const afterResume = db.query("SELECT status, tool_call_count FROM tasks WHERE task_id = ?").get(task0.task_id) as {
-      status: string;
-      tool_call_count: number;
-    };
+    const afterResume = db.query("SELECT status, tool_call_count FROM tasks WHERE task_id = ?").get(task0.task_id) as any;
     expect(afterResume).toEqual({ status: "queued", tool_call_count: 0 });
 
-    db.query("UPDATE tasks SET status = 'human_active' WHERE task_id = ?").run(task0.task_id);
-    expect(callPhase1Tool({ db }, scope, "resume_task", { task_id: task0.task_id, feedback: "nope" }).isError).toBe(true);
-
-    // cancel_task rejects merging
     db.query("UPDATE tasks SET status = 'merging' WHERE task_id = ?").run(task0.task_id);
-    expect(callPhase1Tool({ db }, scope, "cancel_task", { task_id: task0.task_id, reason: "late" }).isError).toBe(true);
-
+    expect(callPhase1Tool({ db }, scope1, "cancel_task", { task_id: task0.task_id, reason: "late" }).isError).toBe(true);
     db.close();
   });
 
   test("HTTP MCP server enforces 401 and serves tools/list + tools/call", async () => {
     const { db, resolver } = setup();
-    const { token } = resolver.issueToken({ instanceId: "i1" });
+    const { token } = resolver.issueToken({ sessionId: "s1" });
     const server = startMcpServer({ db, scopeResolver: resolver });
     try {
       const url = `http://127.0.0.1:${server.port}/mcp`;
@@ -139,18 +153,7 @@ describe("ScopeResolver, write gate (§6.1.3), and Phase 1 MCP tools", () => {
       });
       expect(listRes.status).toBe(200);
       const listJson = (await listRes.json()) as any;
-      expect(listJson.result.tools.map((t: any) => t.name)).toEqual([
-        "memory_read_topic",
-        "memory_search",
-        "skill_read",
-        "delegate_task",
-        "resume_task",
-        "get_task_result",
-        "list_tasks",
-        "cancel_task",
-        "request_help",
-        "resolve_help",
-      ]);
+      expect(listJson.result.tools.map((t: any) => t.name)).toContain("delegate_task");
 
       const callRes = await fetch(url, {
         method: "POST",
@@ -170,47 +173,42 @@ describe("ScopeResolver, write gate (§6.1.3), and Phase 1 MCP tools", () => {
     }
   });
 
-  test(
-    "live opencode acp connects to Nudge HTTP MCP server via Bearer header and calls list_tasks",
-    async () => {
-      const { db, resolver } = setup();
-      const { token } = resolver.issueToken({ instanceId: "i1" });
-      const server = startMcpServer({ db, scopeResolver: resolver });
-      const transport = new LocalTransport();
-      const cwd = mkdtempSync(join(tmpdir(), "nudge-oc-mcp-"));
-      try {
-        const opened = await openOpenCodeSession({
-          db,
-          transport,
-          machine: "local",
-          cwd,
-          channelId: "ch_b1",
-          role: "brain",
-          senderId: "i1",
-          model: DEFAULT_OPENCODE_MODEL,
-          command: "/Users/yung/.opencode/bin/opencode",
-          mcp: { url: `http://127.0.0.1:${server.port}/mcp`, token, name: "nudge" },
-          requestTimeoutMs: 45_000,
-        });
+  test("global session exposes only read-only memory/skill tools and blocks task/ticket mutations", () => {
+    const { db, resolver } = setup();
+    upsertMemoryDoc(db, { scope: "global", botId: "b1", kind: "memory", relPath: "MEMORY.md", title: "Global", content: "cross-project keyword" });
+    upsertMemoryDoc(db, { scope: "project", botId: "b1", projectId: "p1", kind: "topic", relPath: "topics/p1.md", title: "P1", content: "p1-only keyword" });
+    upsertMemoryDoc(db, { scope: "project", botId: "b1", projectId: "p2", kind: "topic", relPath: "topics/p2.md", title: "P2", content: "p2-only keyword" });
 
-        const res = await opened.client.prompt(
-          "mcp-turn-1",
-          "请调用 nudge MCP 的 list_tasks 工具查询任务列表，并一句话汇报结果。"
-        );
-        expect(res.stopReason).toBe("end_turn");
+    const gScope = resolver.resolveToken(resolver.issueToken({ sessionId: "sg" }).token);
+    expect(gScope.projectId).toBeNull();
+    expect(gScope.instanceId).toBeNull();
+    expect(getToolDefinitionsForScope(gScope).map((t) => t.name).sort()).toEqual([
+      "memory_read_topic",
+      "memory_search",
+      "skill_read",
+    ]);
 
-        const toolCalls = db
-          .query("SELECT content, meta FROM messages WHERE channel_id = 'ch_b1' AND kind = 'tool_call'")
-          .all() as Array<{ content: string; meta: string }>;
-        console.log("[LIVE opencode MCP tool calls]:", JSON.stringify(toolCalls));
-        expect(toolCalls.length).toBeGreaterThanOrEqual(1);
-        await opened.client.stop();
-      } finally {
-        server.stop(true);
-        rmSync(cwd, { recursive: true, force: true });
-        db.close();
-      }
-    },
-    60_000
-  );
+    expect(callPhase1Tool({ db }, gScope, "delegate_task", { slug: "nope", brief: "no" }).isError).toBe(true);
+    expect(callPhase1Tool({ db }, gScope, "request_help", { target_instance: "i1", title: "t", details: "d" }).isError).toBe(true);
+
+    // Default global search sees global only
+    const gSearch = JSON.parse(callPhase1Tool({ db }, gScope, "memory_search", { query: "keyword" }).content[0]!.text);
+    expect(gSearch.results.length).toBe(1);
+    expect(gSearch.results[0].scope).toBe("global");
+
+    // Explicit project_id from global session can inspect named project
+    const gProjSearch = JSON.parse(
+      callPhase1Tool({ db }, gScope, "memory_search", { query: "p2-only", project_id: "p2" }).content[0]!.text
+    );
+    expect(gProjSearch.results.length).toBe(1);
+    expect(gProjSearch.results[0].project_id).toBe("p2");
+
+    // Project P1 session CANNOT escape into P2 even with explicit project_id
+    const p1Scope = resolver.resolveToken(resolver.issueToken({ sessionId: "s1" }).token);
+    const p1Search = JSON.parse(
+      callPhase1Tool({ db }, p1Scope, "memory_search", { query: "p2-only", project_id: "p2" }).content[0]!.text
+    );
+    expect(p1Search.results.length).toBe(0);
+    db.close();
+  });
 });

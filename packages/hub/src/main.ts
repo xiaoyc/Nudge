@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { openDatabase } from "./db/index.ts";
+import { probeStaleEnabledProviders } from "./agents/index.ts";
+import { openDatabase, seedDefaultProviders } from "./db/index.ts";
 import { ScopeResolver, startMcpServer } from "./mcp/index.ts";
 import { NudgeOrchestrator } from "./scheduler/index.ts";
 import { ConsoleAuth, createConsoleServer, sendPushNotification } from "./server/index.ts";
@@ -13,6 +14,7 @@ const mcpPort = Number(process.env.NUDGE_PORT_MCP ?? 4175);
 const staticDir = resolve(import.meta.dir, "../../web/dist");
 
 const db = openDatabase(dbPath);
+seedDefaultProviders(db);
 const transport = new LocalTransport();
 const scopeResolver = new ScopeResolver(db, process.env.NUDGE_MCP_SECRET);
 
@@ -39,8 +41,6 @@ const orchestrator = new NudgeOrchestrator({
   transport,
   scopeResolver,
   getMcpUrl: () => `http://127.0.0.1:${mcpServer.port}/mcp`,
-  opencodeBin: process.env.NUDGE_OPENCODE_BIN,
-  defaultModel: process.env.NUDGE_OPENCODE_MODEL ?? "opencode-go/deepseek-v4.1-flash",
   onWsEvent: (ev) => broadcastRef?.(ev),
   onInboxAlert: (alert) => {
     void sendPushNotification(alert);
@@ -64,6 +64,9 @@ console.log(`[nudge-hub] Console listener ready at http://127.0.0.1:${consoleSrv
 if (!process.env.NUDGE_UI_PASSWORD) {
   console.log("[nudge-hub] Dev UI password: nudge-dev (set NUDGE_UI_PASSWORD to override)");
 }
+void probeStaleEnabledProviders(db, {
+  onProbed: () => consoleSrv.broadcast({ type: "providers_changed" }),
+});
 
 const shutdown = async () => {
   console.log("[nudge-hub] shutting down...");

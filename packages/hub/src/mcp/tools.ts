@@ -9,7 +9,8 @@ import {
   ResumeTaskInputSchema,
   type TaskRow,
 } from "@nudge/shared";
-import { withImmediateTransaction } from "../db/index.ts";
+import { listProviders, parseProviderModels, withImmediateTransaction } from "../db/index.ts";
+import { getDriverCapabilities } from "../agents/registry.ts";
 import { readProjectTopic, searchMemory } from "../memory/index.ts";
 import { readBoundSkill } from "../skills/index.ts";
 import { createTicketInTx, resolveTicketInTx } from "../tickets/index.ts";
@@ -29,13 +30,20 @@ export interface McpToolResult {
 
 export interface McpToolContext {
   db: Database;
-  allowedWorkerClis?: string[];
+  allowedWorkerProviders?: string[];
   registryRoot?: string;
   onSteerAbsorbed?: (absorbedIds: number[]) => void;
 }
 
-const MemoryReadTopicSchema = z.object({ topic_name: z.string().min(1).max(200) });
-const MemorySearchSchema = z.object({ query: z.string().min(1).max(500), limit: z.number().int().min(1).max(50).optional() });
+const MemoryReadTopicSchema = z.object({
+  topic_name: z.string().min(1).max(200),
+  project_id: z.string().min(1).max(128).optional(),
+});
+const MemorySearchSchema = z.object({
+  query: z.string().min(1).max(500),
+  project_id: z.string().min(1).max(128).optional(),
+  limit: z.number().int().min(1).max(50).optional(),
+});
 const SkillReadSchema = z.object({ skill_id: z.string().min(1).max(120), file_path: z.string().min(1).max(240).optional() });
 const RequestHelpSchema = z.object({
   target_instance: z.string().min(1).max(128),
@@ -51,13 +59,21 @@ const ResolveHelpSchema = z.object({
 export const ALL_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "memory_read_topic",
-    description: "读取本项目 L2 专题全文（按 bot_id + project_id 硬隔离）。",
-    inputSchema: { type: "object", properties: { topic_name: { type: "string" } }, required: ["topic_name"] },
+    description: "读取 L2 专题全文（项目会话硬隔离于当前项目；全局会话默认读全局，可显式传 project_id）。",
+    inputSchema: {
+      type: "object",
+      properties: { topic_name: { type: "string" }, project_id: { type: "string" } },
+      required: ["topic_name"],
+    },
   },
   {
     name: "memory_search",
-    description: "在当前隔离范围内搜索记忆（FTS5 trigram + <3 字符 LIKE 兜底，含 active/sleeping）。",
-    inputSchema: { type: "object", properties: { query: { type: "string" }, limit: { type: "number" } }, required: ["query"] },
+    description: "在隔离范围内搜索记忆（FTS5 trigram + <3 字符 LIKE 兜底；全局会话可显式传 project_id 查阅指定项目）。",
+    inputSchema: {
+      type: "object",
+      properties: { query: { type: "string" }, project_id: { type: "string" }, limit: { type: "number" } },
+      required: ["query"],
+    },
   },
   {
     name: "skill_read",
@@ -65,14 +81,20 @@ export const ALL_TOOL_DEFINITIONS: McpToolDefinition[] = [
     inputSchema: { type: "object", properties: { skill_id: { type: "string" }, file_path: { type: "string" } }, required: ["skill_id"] },
   },
   {
+    name: "list_providers",
+    description: "列出当前 Hub 已启用的 CLI 引擎与可用模型列表，用于在派发 Subagent 前确认准确的 provider_id 和 model。",
+    inputSchema: { type: "object", properties: {} },
+  },
+  {
     name: "delegate_task",
-    description: "派发一个隔离 Worktree 子任务（Subagent）去编写代码与运行测试。",
+    description: "派发一个隔离 Worktree 子任务（Subagent）。默认情况下请直接在本会话的 worktree 中完成任务；仅在用户要求拆分/并行/隔离子任务或明确指定其他引擎时调用本工具。未传 provider_id 时默认沿用当前会话引擎。",
     inputSchema: {
       type: "object",
       properties: {
         slug: { type: "string" },
         brief: { type: "string" },
-        cli: { type: "string" },
+        provider_id: { type: "string" },
+        model: { type: "string" },
         skills: { type: "array", items: { type: "string" } },
       },
       required: ["slug", "brief"],
@@ -131,6 +153,15 @@ export const ALL_TOOL_DEFINITIONS: McpToolDefinition[] = [
   },
 ];
 
+export const GLOBAL_TOOL_NAMES = new Set(["memory_read_topic", "memory_search", "skill_read"]);
+
+export function getToolDefinitionsForScope(scope: McpScope): McpToolDefinition[] {
+  if (scope.projectId === null || scope.instanceId === null) {
+    return ALL_TOOL_DEFINITIONS.filter((t) => GLOBAL_TOOL_NAMES.has(t.name));
+  }
+  return ALL_TOOL_DEFINITIONS;
+}
+
 // Backward-compatible alias for Phase 1 imports
 export const PHASE1_TOOL_DEFINITIONS = ALL_TOOL_DEFINITIONS;
 
@@ -166,7 +197,7 @@ function writeAuditInTx(
 ) {
   db.query(
     "INSERT INTO audit_log (actor, action, ref_type, ref_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)"
-  ).run(`brain:${scope.instanceId}`, action, refType, refId, JSON.stringify(detail), Date.now());
+  ).run(`brain:${scope.instanceId ?? scope.botId}`, action, refType, refId, JSON.stringify(detail), Date.now());
 }
 
 export function callPhase1Tool(
@@ -177,19 +208,46 @@ export function callPhase1Tool(
 ): McpToolResult {
   const { db } = ctx;
 
-  // Read-only memory & skill tools
+  // Read-only memory, skill & provider discovery tools
+  if (name === "list_providers") {
+    const allowedSet = ctx.allowedWorkerProviders?.length ? new Set(ctx.allowedWorkerProviders) : null;
+    const rows = listProviders(db)
+      .filter((p) => p.enabled === 1)
+      .filter((p) => !allowedSet || allowedSet.has(p.provider_id))
+      .map((p) => ({
+        provider_id: p.provider_id,
+        kind: p.kind,
+        display_name: p.display_name,
+        default_model: p.default_model,
+        probe_status: p.probe_status,
+        models: parseProviderModels(p).map((m) => ({ id: m.id, label: m.label, isDefault: m.isDefault })),
+        capabilities: getDriverCapabilities(p.kind),
+      }));
+    return okJson({ providers: rows, current_session_provider_id: scope.sessionProviderId });
+  }
+
   if (name === "memory_read_topic") {
     const parsed = MemoryReadTopicSchema.safeParse(rawArgs);
     if (!parsed.success) return errText(parsed.error.message);
-    const doc = readProjectTopic(db, scope.botId, scope.projectId, parsed.data.topic_name);
+    const targetProjectId = scope.projectId !== null ? scope.projectId : (parsed.data.project_id ?? null);
+    const doc = readProjectTopic(db, scope.botId, targetProjectId, parsed.data.topic_name);
     if (!doc) return errText(`Topic not found: ${parsed.data.topic_name}`);
-    return okJson({ doc_id: doc.doc_id, rel_path: doc.rel_path, title: doc.title, version: doc.version, content: doc.content });
+    return okJson({
+      doc_id: doc.doc_id,
+      scope: doc.scope,
+      project_id: doc.project_id,
+      rel_path: doc.rel_path,
+      title: doc.title,
+      version: doc.version,
+      content: doc.content,
+    });
   }
 
   if (name === "memory_search") {
     const parsed = MemorySearchSchema.safeParse(rawArgs);
     if (!parsed.success) return errText(parsed.error.message);
-    const hits = searchMemory(db, scope.botId, scope.projectId, parsed.data.query, parsed.data.limit);
+    const targetProjectId = scope.projectId !== null ? scope.projectId : (parsed.data.project_id ?? null);
+    const hits = searchMemory(db, scope.botId, targetProjectId, parsed.data.query, parsed.data.limit);
     return okJson({ results: hits });
   }
 
@@ -197,14 +255,23 @@ export function callPhase1Tool(
     const parsed = SkillReadSchema.safeParse(rawArgs);
     if (!parsed.success) return errText(parsed.error.message);
     try {
-      const content = readBoundSkill(db, scope.instanceId, parsed.data.skill_id, parsed.data.file_path, ctx.registryRoot);
+      const content = readBoundSkill(db, scope.botId, scope.instanceId, parsed.data.skill_id, parsed.data.file_path, ctx.registryRoot);
       return okJson({ skill_id: parsed.data.skill_id, content });
     } catch (err) {
       return errText(err instanceof Error ? err.message : String(err));
     }
   }
 
+  const requireProjectScope = (): { instanceId: string; projectId: string } | McpToolResult => {
+    if (!scope.instanceId || !scope.projectId) {
+      return errText("当前为全局会话（未绑定代码仓库），不支持任务派发或跨 Bot 工单；请在该 Bot 下新建绑定项目的会话。");
+    }
+    return { instanceId: scope.instanceId, projectId: scope.projectId };
+  };
+
   if (name === "list_tasks") {
+    const projScope = requireProjectScope();
+    if ("content" in projScope) return projScope;
     const parsed = ListTasksInputSchema.safeParse(rawArgs ?? {});
     if (!parsed.success) return errText(parsed.error.message);
     const limit = parsed.data.limit ?? 50;
@@ -213,34 +280,39 @@ export function callPhase1Tool(
           .query(
             "SELECT task_id, slug, branch_name, status, attempt, tool_call_count, updated_at FROM tasks WHERE instance_id = ? AND status = ? ORDER BY updated_at DESC LIMIT ?"
           )
-          .all(scope.instanceId, parsed.data.status, limit) as Partial<TaskRow>[])
+          .all(projScope.instanceId, parsed.data.status, limit) as Partial<TaskRow>[])
       : (db
           .query(
             "SELECT task_id, slug, branch_name, status, attempt, tool_call_count, updated_at FROM tasks WHERE instance_id = ? ORDER BY updated_at DESC LIMIT ?"
           )
-          .all(scope.instanceId, limit) as Partial<TaskRow>[]);
+          .all(projScope.instanceId, limit) as Partial<TaskRow>[]);
     return okJson({ tasks: rows });
   }
 
   if (name === "get_task_result") {
+    const projScope = requireProjectScope();
+    if ("content" in projScope) return projScope;
     const parsed = GetTaskResultInputSchema.safeParse(rawArgs);
     if (!parsed.success) return errText(parsed.error.message);
     const row = db
       .query(
         "SELECT task_id, slug, branch_name, base_sha, head_sha, merged_sha, status, diff_summary, checks_result, error_message, tool_call_count, updated_at FROM tasks WHERE task_id = ? AND instance_id = ?"
       )
-      .get(parsed.data.task_id, scope.instanceId) as Partial<TaskRow> | null;
+      .get(parsed.data.task_id, projScope.instanceId) as Partial<TaskRow> | null;
     if (!row) return errText(`Task not found in this instance: ${parsed.data.task_id}`);
     return okJson(row);
   }
 
   // Write tools (ALL gated in BEGIN IMMEDIATE)
   if (name === "delegate_task") {
+    const projScope = requireProjectScope();
+    if ("content" in projScope) return projScope;
     const parsed = DelegateTaskInputSchema.safeParse(rawArgs);
     if (!parsed.success) return errText(parsed.error.message);
     const input = parsed.data;
-    if (input.cli && ctx.allowedWorkerClis?.length && !ctx.allowedWorkerClis.includes(input.cli)) {
-      return errText(`CLI not allowed by whitelist: ${input.cli}`);
+    const providerId = input.provider_id ?? scope.sessionProviderId ?? null;
+    if (providerId && ctx.allowedWorkerProviders?.length && !ctx.allowedWorkerProviders.includes(providerId)) {
+      return errText(`Provider not allowed by whitelist: ${providerId}`);
     }
 
     return withImmediateTransaction(db, () => {
@@ -253,37 +325,65 @@ export function callPhase1Tool(
             `SELECT s.skill_id
              FROM instance_skills isx
              JOIN skills s ON s.skill_id = isx.skill_id AND s.version = isx.skill_version
-             WHERE isx.instance_id = ? AND isx.enabled = 1 AND isx.scope IN ('worker', 'both') AND s.status = 'approved'`
+             WHERE isx.instance_id = ? AND isx.enabled = 1 AND isx.scope IN ('worker', 'both') AND s.status = 'approved'
+             UNION
+             SELECT s.skill_id
+             FROM bot_profile_skills bs
+             JOIN skills s ON s.skill_id = bs.skill_id AND s.version = bs.skill_version
+             WHERE bs.bot_id = ? AND bs.scope IN ('worker', 'both') AND s.status = 'approved'
+               AND NOT EXISTS (
+                 SELECT 1 FROM instance_skills dis
+                 WHERE dis.instance_id = ? AND dis.skill_id = bs.skill_id AND dis.enabled = 0
+               )`
           )
-          .all(scope.instanceId) as Array<{ skill_id: string }>;
+          .all(projScope.instanceId, scope.botId, projScope.instanceId) as Array<{ skill_id: string }>;
         const allowedSet = new Set(bound.map((b) => b.skill_id));
         for (const sk of input.skills) {
           if (!allowedSet.has(sk)) return errText(`Skill not bound/approved for worker scope: ${sk}`);
         }
       }
 
-      const proj = db.query("SELECT machine_id FROM projects WHERE project_id = ?").get(scope.projectId) as { machine_id: string } | null;
-      if (!proj) return errText(`Project not found: ${scope.projectId}`);
+      const proj = db.query("SELECT machine_id FROM projects WHERE project_id = ?").get(projScope.projectId) as { machine_id: string } | null;
+      if (!proj) return errText(`Project not found: ${projScope.projectId}`);
 
       const now = Date.now();
       const shortId = randomUUID().slice(0, 8);
       const taskId = `t_${shortId}`;
       const channelId = `ch_task_${shortId}`;
       const branchName = `task/${taskId}-${input.slug}`;
+      const model =
+        input.model ??
+        (providerId === scope.sessionProviderId ? scope.sessionModel : null);
 
       db.query("INSERT INTO channels (channel_id, type, title, status, created_at) VALUES (?, 'task_chat', ?, 'open', ?)").run(channelId, input.slug, now);
       db.query(
-        `INSERT INTO tasks (task_id, instance_id, channel_id, machine_id, slug, branch_name, resume_mode, status, brief, status_changed_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'prepare', 'queued', ?, ?, ?, ?)`
-      ).run(taskId, scope.instanceId, channelId, proj.machine_id, input.slug, branchName, input.brief, now, now, now);
+        `INSERT INTO tasks (task_id, instance_id, origin_session_id, channel_id, machine_id, provider_id, model, slug, branch_name, resume_mode, status, brief, status_changed_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'prepare', 'queued', ?, ?, ?, ?)`
+      ).run(
+        taskId,
+        projScope.instanceId,
+        scope.sessionId,
+        channelId,
+        proj.machine_id,
+        providerId,
+        model,
+        input.slug,
+        branchName,
+        input.brief,
+        now,
+        now,
+        now
+      );
 
-      enqueueOutboxInTx(db, `spawn:${taskId}:1`, "spawn_task", { task_id: taskId, cli: input.cli ?? scope.workerCli, skills: input.skills ?? [] }, proj.machine_id);
-      writeAuditInTx(db, scope, "delegate_task", "task", taskId, { slug: input.slug, branchName });
+      enqueueOutboxInTx(db, `spawn:${taskId}:1`, "spawn_task", { task_id: taskId, provider_id: providerId, model, skills: input.skills ?? [] }, proj.machine_id);
+      writeAuditInTx(db, scope, "delegate_task", "task", taskId, { slug: input.slug, branchName, origin_session_id: scope.sessionId, provider_id: providerId });
       return okJson({ task_id: taskId, channel_id: channelId, branch_name: branchName, status: "queued" });
     });
   }
 
   if (name === "resume_task") {
+    const projScope = requireProjectScope();
+    if ("content" in projScope) return projScope;
     const parsed = ResumeTaskInputSchema.safeParse(rawArgs);
     if (!parsed.success) return errText(parsed.error.message);
     const input = parsed.data;
@@ -291,7 +391,7 @@ export function callPhase1Tool(
       const gate = checkWriteGateInTx(db, scope, ctx.onSteerAbsorbed);
       if (!gate.allowed) return errText(gate.errorText);
 
-      const task = db.query("SELECT * FROM tasks WHERE task_id = ? AND instance_id = ?").get(input.task_id, scope.instanceId) as TaskRow | null;
+      const task = db.query("SELECT * FROM tasks WHERE task_id = ? AND instance_id = ?").get(input.task_id, projScope.instanceId) as TaskRow | null;
       if (!task) return errText(`Task not found in this instance: ${input.task_id}`);
       const allowedStatuses = new Set(["waiting_review", "merge_conflict", "paused_guardrail", "failed"]);
       if (!allowedStatuses.has(task.status)) return errText(`Cannot resume task in status '${task.status}'`);
@@ -310,6 +410,8 @@ export function callPhase1Tool(
   }
 
   if (name === "cancel_task") {
+    const projScope = requireProjectScope();
+    if ("content" in projScope) return projScope;
     const parsed = CancelTaskInputSchema.safeParse(rawArgs);
     if (!parsed.success) return errText(parsed.error.message);
     const input = parsed.data;
@@ -317,7 +419,7 @@ export function callPhase1Tool(
       const gate = checkWriteGateInTx(db, scope, ctx.onSteerAbsorbed);
       if (!gate.allowed) return errText(gate.errorText);
 
-      const task = db.query("SELECT * FROM tasks WHERE task_id = ? AND instance_id = ?").get(input.task_id, scope.instanceId) as TaskRow | null;
+      const task = db.query("SELECT * FROM tasks WHERE task_id = ? AND instance_id = ?").get(input.task_id, projScope.instanceId) as TaskRow | null;
       if (!task) return errText(`Task not found in this instance: ${input.task_id}`);
       if (task.status === "merging") return errText("Cannot cancel a task while status is 'merging'.");
       if (task.status === "merged" || task.status === "cancelled") return errText(`Task is already terminal: ${task.status}`);
@@ -333,6 +435,8 @@ export function callPhase1Tool(
   }
 
   if (name === "request_help") {
+    const projScope = requireProjectScope();
+    if ("content" in projScope) return projScope;
     const parsed = RequestHelpSchema.safeParse(rawArgs);
     if (!parsed.success) return errText(parsed.error.message);
     try {
@@ -340,7 +444,7 @@ export function callPhase1Tool(
         const gate = checkWriteGateInTx(db, scope, ctx.onSteerAbsorbed);
         if (!gate.allowed) return errText(gate.errorText);
         const ticket = createTicketInTx(db, {
-          fromInstanceId: scope.instanceId,
+          fromInstanceId: projScope.instanceId,
           toInstanceId: parsed.data.target_instance,
           title: parsed.data.title,
           details: parsed.data.details,
@@ -360,13 +464,15 @@ export function callPhase1Tool(
   }
 
   if (name === "resolve_help") {
+    const projScope = requireProjectScope();
+    if ("content" in projScope) return projScope;
     const parsed = ResolveHelpSchema.safeParse(rawArgs);
     if (!parsed.success) return errText(parsed.error.message);
     try {
       return withImmediateTransaction(db, () => {
         const gate = checkWriteGateInTx(db, scope, ctx.onSteerAbsorbed);
         if (!gate.allowed) return errText(gate.errorText);
-        const ticket = resolveTicketInTx(db, parsed.data.ticket_id, scope.instanceId, parsed.data.result);
+        const ticket = resolveTicketInTx(db, parsed.data.ticket_id, projScope.instanceId, parsed.data.result);
         writeAuditInTx(db, scope, "resolve_help", "ticket", ticket.ticket_id, { status: ticket.status });
         return okJson({ ticket_id: ticket.ticket_id, status: ticket.status });
       });

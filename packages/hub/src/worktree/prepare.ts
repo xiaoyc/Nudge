@@ -1,16 +1,18 @@
-import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync, appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import type { Database } from "bun:sqlite";
-import type { TaskRow } from "@nudge/shared";
+import type { SessionRow, TaskRow } from "@nudge/shared";
 import { withImmediateTransaction } from "../db/index.ts";
+import { isPathInside, makeDirLink, removeDirRecursiveSafe } from "../platform/index.ts";
 import { mountWorkerSkills } from "../skills/index.ts";
 import type { ExecutorTransport } from "../transport/index.ts";
 import {
+  createWorktreeBranch,
   findWorktreePathByBranch,
   gitRevParse,
   listWorktrees,
+  removeWorktreeBranch,
   runGit,
-  runWt,
   type WtRunnerOptions,
 } from "./wt.ts";
 
@@ -109,29 +111,43 @@ export async function initProjectBrainWorktree(
 
 export function cleanNudgeDir(worktreePath: string): void {
   const nudgeDir = join(worktreePath, ".nudge");
-  if (!existsSync(nudgeDir)) return;
-  try {
-    chmodSync(nudgeDir, 0o755);
-  } catch {
-    // ignore
-  }
-  const restoreWritable = (dir: string) => {
-    const proc = Bun.spawnSync(["chmod", "-R", "u+w", dir], { stdin: "ignore" });
-    if (proc.exitCode !== 0) {
-      // ignore permission errors on missing paths
-    }
-  };
-  restoreWritable(nudgeDir);
-  rmSync(nudgeDir, { recursive: true, force: true });
+  removeDirRecursiveSafe(nudgeDir);
 }
 
-function copyDotEnvFiles(repoPath: string, worktreePath: string): void {
-  const envFile = ".env";
-  const src = resolve(repoPath, envFile);
-  const dst = resolve(worktreePath, envFile);
-  if (!dst.startsWith(resolve(worktreePath) + "/")) return;
-  if (existsSync(src) && !existsSync(dst)) {
-    writeFileSync(dst, readFileSync(src));
+interface ProjectPrepareConfig {
+  copyFiles?: string[];
+  sharedDirectories?: string[];
+}
+
+function parseProjectPrepareConfig(configJson: string): ProjectPrepareConfig {
+  try {
+    return JSON.parse(configJson || "{}") as ProjectPrepareConfig;
+  } catch {
+    return {};
+  }
+}
+
+function applyProjectWorkspacePrep(
+  repoPath: string,
+  worktreePath: string,
+  configJson: string
+): void {
+  const cfg = parseProjectPrepareConfig(configJson);
+  const copyFiles = cfg.copyFiles?.length ? cfg.copyFiles : [".env"];
+  for (const relFile of copyFiles) {
+    const src = resolve(repoPath, relFile);
+    const dst = resolve(worktreePath, relFile);
+    if (!isPathInside(src, repoPath) || !isPathInside(dst, worktreePath)) continue;
+    if (existsSync(src) && !existsSync(dst)) {
+      mkdirSync(dirname(dst), { recursive: true });
+      writeFileSync(dst, readFileSync(src));
+    }
+  }
+  for (const relDir of cfg.sharedDirectories ?? []) {
+    const src = resolve(repoPath, relDir);
+    const dst = resolve(worktreePath, relDir);
+    if (!isPathInside(src, repoPath) || !isPathInside(dst, worktreePath)) continue;
+    makeDirLink(src, dst);
   }
 }
 
@@ -198,23 +214,12 @@ export async function nudgePrepare(
       const items = await listWorktrees(runner, project.repo_path);
       let existingPath = findWorktreePathByBranch(items, task.branch_name);
       if (!existingPath) {
-        const res = await runWt(runner, project.repo_path, [
-          "switch",
-          "-c",
+        existingPath = await createWorktreeBranch(
+          runner,
+          project.repo_path,
           task.branch_name,
-          "--base",
-          project.integration_branch,
-          "--yes",
-          "--no-cd",
-        ]);
-        if (res.code !== 0) {
-          throw new Error(`wt switch -c failed (${res.code}): ${res.stderr || res.stdout}`);
-        }
-        const refreshed = await listWorktrees(runner, project.repo_path);
-        existingPath = findWorktreePathByBranch(refreshed, task.branch_name);
-      }
-      if (!existingPath) {
-        throw new Error(`Could not resolve worktree path for branch ${task.branch_name}`);
+          project.integration_branch
+        );
       }
       worktreePath = existingPath;
       baseSha = await gitRevParse(runner, project.repo_path, project.integration_branch);
@@ -223,9 +228,9 @@ export async function nudgePrepare(
       ).run(worktreePath, baseSha, baseSha, Date.now(), taskId);
     }
 
-    // Step 2: copy .env fallback
+    // Step 2: copy configured files (.env fallback) and link shared directories
     if (task.prep_step < 2) {
-      copyDotEnvFiles(project.repo_path, worktreePath!);
+      applyProjectWorkspacePrep(project.repo_path, worktreePath!, project.config_json);
       db.query("UPDATE tasks SET prep_step = 2, updated_at = ? WHERE task_id = ?").run(
         Date.now(),
         taskId
@@ -270,14 +275,7 @@ export async function nudgePrepare(
     if (worktreePath && existsSync(worktreePath)) {
       cleanNudgeDir(worktreePath);
     }
-    await runWt(runner, project.repo_path, [
-      "remove",
-      "-f",
-      "-D",
-      "--foreground",
-      task.branch_name,
-      "--yes",
-    ]).catch(() => {});
+    await removeWorktreeBranch(runner, project.repo_path, task.branch_name, worktreePath, true);
 
     const now = Date.now();
     const message = err instanceof Error ? err.message : String(err);
@@ -294,9 +292,11 @@ export async function nudgePrepare(
          WHERE task_id = ?`
       ).run(message, now, now, now, taskId);
       db.query(
-        `INSERT OR IGNORE INTO brain_inbox_events (instance_id, idempotency_key, event_type, urgent, payload, created_at)
-         VALUES (?, ?, 'task_failed', 0, ?, ?)`
+        `INSERT OR IGNORE INTO brain_inbox_events (instance_id, target_session_id, idempotency_key, event_type, urgent, payload, created_at)
+         VALUES (?, COALESCE(?, (SELECT session_id FROM sessions WHERE instance_id = ? AND kind = 'home' LIMIT 1)), ?, 'task_failed', 0, ?, ?)`
       ).run(
+        task.instance_id,
+        task.origin_session_id ?? null,
         task.instance_id,
         `task_failed:${taskId}:prep:${task.attempt}`,
         JSON.stringify({ task_id: taskId, slug: task.slug, error: message }),
@@ -305,4 +305,107 @@ export async function nudgePrepare(
     });
     throw err;
   }
+}
+
+/**
+ * Ensures a project-bound session has its own isolated writable git worktree
+ * branched from project.integration_branch via Worktrunk (never the shared _brain_ro).
+ */
+export async function ensureSessionWorktree(
+  db: Database,
+  transport: ExecutorTransport,
+  sessionId: string,
+  opts?: { wtConfigPath?: string }
+): Promise<{ worktreePath: string; branchName: string; baseSha: string }> {
+  const sess = db
+    .query("SELECT * FROM sessions WHERE session_id = ?")
+    .get(sessionId) as SessionRow | null;
+  if (!sess) throw new Error(`Session not found: ${sessionId}`);
+  if (!sess.project_id) {
+    throw new Error(`Global session ${sessionId} has no bound project worktree`);
+  }
+
+  const project = db
+    .query("SELECT * FROM projects WHERE project_id = ?")
+    .get(sess.project_id) as ProjectRow | null;
+  if (!project) throw new Error(`Project not found: ${sess.project_id}`);
+
+  const { integrationTipSha } = await initProjectBrainWorktree(
+    db,
+    transport,
+    project.project_id,
+    opts?.wtConfigPath
+  );
+
+  const runner: WtRunnerOptions = {
+    transport,
+    machine: project.machine_id,
+    configPath: opts?.wtConfigPath,
+  };
+  ensureGitExcludeNudge(project.repo_path);
+
+  const branchName = sess.branch_name ?? `session/${sessionId}`;
+  let worktreePath = sess.worktree_path;
+  let baseSha = sess.base_sha;
+
+  if (!worktreePath || !existsSync(join(worktreePath, ".git"))) {
+    const items = await listWorktrees(runner, project.repo_path);
+    let existingPath = findWorktreePathByBranch(items, branchName);
+    if (!existingPath) {
+      existingPath = await createWorktreeBranch(
+        runner,
+        project.repo_path,
+        branchName,
+        project.integration_branch
+      );
+    }
+    worktreePath = existingPath;
+    baseSha = baseSha ?? integrationTipSha;
+    applyProjectWorkspacePrep(project.repo_path, worktreePath, project.config_json);
+    db.query(
+      "UPDATE sessions SET branch_name = ?, worktree_path = ?, base_sha = ?, head_sha = COALESCE(head_sha, ?), updated_at = ? WHERE session_id = ?"
+    ).run(branchName, worktreePath, baseSha, baseSha, Date.now(), sessionId);
+  }
+
+  return {
+    worktreePath,
+    branchName,
+    baseSha: baseSha ?? integrationTipSha,
+  };
+}
+
+/**
+ * Tears down a closed session's isolated worktree & branch cleanly.
+ */
+export async function teardownSessionWorktree(
+  db: Database,
+  transport: ExecutorTransport,
+  sessionId: string,
+  opts?: { wtConfigPath?: string; deleteBranch?: boolean }
+): Promise<void> {
+  const sess = db
+    .query("SELECT project_id, branch_name, worktree_path FROM sessions WHERE session_id = ?")
+    .get(sessionId) as { project_id: string | null; branch_name: string | null; worktree_path: string | null } | null;
+  if (!sess || !sess.project_id || !sess.branch_name) return;
+
+  const project = db
+    .query("SELECT * FROM projects WHERE project_id = ?")
+    .get(sess.project_id) as ProjectRow | null;
+  if (!project || !existsSync(project.repo_path)) return;
+
+  const runner: WtRunnerOptions = {
+    transport,
+    machine: project.machine_id,
+    configPath: opts?.wtConfigPath,
+  };
+  if (sess.worktree_path && existsSync(sess.worktree_path)) {
+    cleanNudgeDir(sess.worktree_path);
+  }
+  await removeWorktreeBranch(
+    runner,
+    project.repo_path,
+    sess.branch_name,
+    sess.worktree_path,
+    opts?.deleteBranch !== false
+  );
 }

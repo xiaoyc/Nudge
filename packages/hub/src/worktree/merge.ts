@@ -2,6 +2,14 @@ import { existsSync } from "node:fs";
 import type { Database } from "bun:sqlite";
 import type { TaskRow } from "@nudge/shared";
 import { withImmediateTransaction } from "../db/index.ts";
+import { buildShellCommand, removeDirRecursiveSafe } from "../platform/index.ts";
+
+export function isTaskWorktreePresent<T extends { machine_id: string; worktree_path: string | null }>(
+  task: T
+): task is T & { worktree_path: string } {
+  if (!task.worktree_path) return false;
+  return task.machine_id !== "local" || existsSync(task.worktree_path);
+}
 import type { ExecutorTransport } from "../transport/index.ts";
 import { cleanNudgeDir, type ProjectRow } from "./prepare.ts";
 import { gitRevParse, runGit, runWt, type WtRunnerOptions } from "./wt.ts";
@@ -88,7 +96,7 @@ export async function handleWorkerEndTurn(
   opts?: { wtConfigPath?: string }
 ): Promise<{ status: "waiting_review"; headSha: string; diffSummary: string }> {
   const { task, project } = loadTaskAndProject(db, taskId);
-  if (!task.worktree_path || !existsSync(task.worktree_path)) {
+  if (!isTaskWorktreePresent(task)) {
     throw new Error(`Task worktree missing for ${taskId}`);
   }
   const runner: WtRunnerOptions = {
@@ -113,7 +121,7 @@ export async function handleWorkerEndTurn(
 
   let checksResult: string | null = null;
   if (cfg.checksCmd) {
-    const checkRes = await transport.exec(project.machine_id, ["sh", "-c", cfg.checksCmd], {
+    const checkRes = await transport.exec(project.machine_id, buildShellCommand(cfg.checksCmd), {
       cwd: task.worktree_path,
       timeoutMs: 180_000,
     });
@@ -308,7 +316,7 @@ export async function approveAndMergeTask(
       let checksResultAfterRebase: string | null = null;
       let checksOkAfterRebase = true;
       if (cfg.checksCmd) {
-        const checkRes = await transport.exec(project.machine_id, ["sh", "-c", cfg.checksCmd], {
+        const checkRes = await transport.exec(project.machine_id, buildShellCommand(cfg.checksCmd), {
           cwd: task.worktree_path,
           timeoutMs: 180_000,
         });
@@ -407,9 +415,11 @@ export async function approveAndMergeTask(
         "UPDATE projects SET integration_tip_sha = ?, merge_lock_task_id = NULL WHERE project_id = ?"
       ).run(mergedSha, project.project_id);
       db.query(
-        `INSERT OR IGNORE INTO brain_inbox_events (instance_id, idempotency_key, event_type, urgent, payload, created_at)
-         VALUES (?, ?, 'task_merged', 0, ?, ?)`
+        `INSERT OR IGNORE INTO brain_inbox_events (instance_id, target_session_id, idempotency_key, event_type, urgent, payload, created_at)
+         VALUES (?, COALESCE(?, (SELECT session_id FROM sessions WHERE instance_id = ? AND kind = 'home' LIMIT 1)), ?, 'task_merged', 0, ?, ?)`
       ).run(
+        task.instance_id,
+        task.origin_session_id ?? null,
         task.instance_id,
         `task_merged:${taskId}:${mergedSha}`,
         JSON.stringify({ task_id: taskId, slug: task.slug, merged_sha: mergedSha }),
@@ -474,17 +484,53 @@ export async function teardownTaskWorktree(
   if (task.worktree_path && existsSync(task.worktree_path)) {
     cleanNudgeDir(task.worktree_path);
   }
-  const rmRes = await runWt(runner, project.repo_path, [
-    "remove",
-    "-f",
-    "-D",
-    "--foreground",
-    task.branch_name,
-    "--yes",
-  ]);
+  const repoAvailable = project.machine_id !== "local" || existsSync(project.repo_path);
+  let wtOk = false;
+  if (repoAvailable) {
+    try {
+      const rmRes = await runWt(runner, project.repo_path, [
+        "remove",
+        "-f",
+        "-D",
+        "--foreground",
+        task.branch_name,
+        "--yes",
+      ]);
+      wtOk = rmRes.code === 0;
+    } catch {
+      wtOk = false;
+    }
+  }
+  if (!repoAvailable || !wtOk) {
+    if (repoAvailable) {
+      if (task.worktree_path && (project.machine_id !== "local" || existsSync(task.worktree_path))) {
+        try {
+          await runGit(runner, project.repo_path, ["worktree", "remove", "--force", task.worktree_path]);
+        } catch {
+          // best-effort fallback
+        }
+      }
+      try {
+        await runGit(runner, project.repo_path, ["worktree", "prune"]);
+      } catch {
+        // best-effort fallback
+      }
+      try {
+        await runGit(runner, project.repo_path, ["branch", "-D", task.branch_name]);
+      } catch {
+        // best-effort fallback
+      }
+    }
+    if (project.machine_id === "local" && task.worktree_path && existsSync(task.worktree_path)) {
+      removeDirRecursiveSafe(task.worktree_path);
+    }
+  }
   const now = Date.now();
   const nextStatus = opts?.targetStatus ?? "cancelled";
-  const releasedAt = rmRes.code === 0 || !task.worktree_path || !existsSync(task.worktree_path) ? now : null;
+  const releasedAt =
+    wtOk || !task.worktree_path || (project.machine_id === "local" && !existsSync(task.worktree_path))
+      ? now
+      : null;
 
   withImmediateTransaction(db, () => {
     db.query(
@@ -499,9 +545,14 @@ export async function teardownTaskWorktree(
     ).run(nextStatus, releasedAt, now, now, taskId);
     if (nextStatus === "cancelled") {
       db.query(
-        `INSERT OR IGNORE INTO brain_inbox_events (instance_id, idempotency_key, event_type, urgent, payload, created_at)
-         VALUES (?, ?, 'task_cancelled', 0, ?, ?)`
+        "UPDATE permission_requests SET status = 'expired', decided_at = ? WHERE task_id = ? AND status = 'pending'"
+      ).run(now, taskId);
+      db.query(
+        `INSERT OR IGNORE INTO brain_inbox_events (instance_id, target_session_id, idempotency_key, event_type, urgent, payload, created_at)
+         VALUES (?, COALESCE(?, (SELECT session_id FROM sessions WHERE instance_id = ? AND kind = 'home' LIMIT 1)), ?, 'task_cancelled', 0, ?, ?)`
       ).run(
+        task.instance_id,
+        task.origin_session_id ?? null,
         task.instance_id,
         `task_cancelled:${taskId}`,
         JSON.stringify({ task_id: taskId, slug: task.slug, reason: task.error_message }),

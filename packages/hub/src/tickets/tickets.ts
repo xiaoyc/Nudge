@@ -51,6 +51,25 @@ export function wouldCreateWaitCycle(db: Database, fromId: string, toId: string)
   return false;
 }
 
+function syncTicketBlockedFlag(db: Database, instanceId: string): void {
+  const row = db
+    .query(
+      "SELECT COUNT(*) AS c FROM tickets WHERE from_instance_id = ? AND blocking = 1 AND status IN ('open', 'in_progress')"
+    )
+    .get(instanceId) as { c: number };
+  db.query("UPDATE bot_instances SET ticket_blocked = ? WHERE instance_id = ?").run(
+    row.c > 0 ? 1 : 0,
+    instanceId
+  );
+}
+
+function getHomeSessionId(db: Database, instanceId: string): string | null {
+  const row = db
+    .query("SELECT session_id FROM sessions WHERE instance_id = ? AND kind = 'home' LIMIT 1")
+    .get(instanceId) as { session_id: string } | null;
+  return row?.session_id ?? null;
+}
+
 export function createTicketInTx(
   db: Database,
   input: {
@@ -97,16 +116,17 @@ export function createTicketInTx(
     ) as TicketRow;
 
   if (blocking) {
-    db.query("UPDATE bot_instances SET status = 'blocked_on_ticket' WHERE instance_id = ?").run(
+    db.query("UPDATE bot_instances SET ticket_blocked = 1 WHERE instance_id = ?").run(
       input.fromInstanceId
     );
   }
 
   db.query(
-    `INSERT OR IGNORE INTO brain_inbox_events (instance_id, idempotency_key, event_type, urgent, payload, created_at)
-     VALUES (?, ?, 'ticket_assigned', 1, ?, ?)`
+    `INSERT OR IGNORE INTO brain_inbox_events (instance_id, target_session_id, idempotency_key, event_type, urgent, payload, created_at)
+     VALUES (?, ?, ?, 'ticket_assigned', 1, ?, ?)`
   ).run(
     input.toInstanceId,
+    getHomeSessionId(db, input.toInstanceId),
     `ticket_assigned:${ticketId}`,
     JSON.stringify({ ticket_id: ticketId, from: input.fromInstanceId, title: input.title }),
     now
@@ -138,15 +158,14 @@ export function resolveTicketInTx(
     .get(result, now, ticketId) as TicketRow;
 
   if (ticket.blocking === 1) {
-    db.query(
-      "UPDATE bot_instances SET status = 'idle' WHERE instance_id = ? AND status = 'blocked_on_ticket'"
-    ).run(ticket.from_instance_id);
+    syncTicketBlockedFlag(db, ticket.from_instance_id);
   }
   db.query(
-    `INSERT OR IGNORE INTO brain_inbox_events (instance_id, idempotency_key, event_type, urgent, payload, created_at)
-     VALUES (?, ?, 'ticket_resolved', 1, ?, ?)`
+    `INSERT OR IGNORE INTO brain_inbox_events (instance_id, target_session_id, idempotency_key, event_type, urgent, payload, created_at)
+     VALUES (?, ?, ?, 'ticket_resolved', 1, ?, ?)`
   ).run(
     ticket.from_instance_id,
+    getHomeSessionId(db, ticket.from_instance_id),
     `ticket_resolved:${ticketId}`,
     JSON.stringify({ ticket_id: ticketId, title: ticket.title, result }),
     now
@@ -166,15 +185,14 @@ export function cancelTicket(db: Database, ticketId: string): TicketRow {
       .query("UPDATE tickets SET status = 'cancelled', updated_at = ? WHERE ticket_id = ? RETURNING *")
       .get(now, ticketId) as TicketRow;
     if (ticket.blocking === 1) {
-      db.query(
-        "UPDATE bot_instances SET status = 'idle' WHERE instance_id = ? AND status = 'blocked_on_ticket'"
-      ).run(ticket.from_instance_id);
+      syncTicketBlockedFlag(db, ticket.from_instance_id);
     }
     db.query(
-      `INSERT OR IGNORE INTO brain_inbox_events (instance_id, idempotency_key, event_type, urgent, payload, created_at)
-       VALUES (?, ?, 'ticket_cancelled', 1, ?, ?)`
+      `INSERT OR IGNORE INTO brain_inbox_events (instance_id, target_session_id, idempotency_key, event_type, urgent, payload, created_at)
+       VALUES (?, ?, ?, 'ticket_cancelled', 1, ?, ?)`
     ).run(
       ticket.from_instance_id,
+      getHomeSessionId(db, ticket.from_instance_id),
       `ticket_cancelled:${ticketId}`,
       JSON.stringify({ ticket_id: ticketId, title: ticket.title }),
       now
@@ -201,15 +219,14 @@ export function scanExpiredTickets(db: Database, now = Date.now()): string[] {
         tk.ticket_id
       );
       if (tk.blocking === 1) {
-        db.query(
-          "UPDATE bot_instances SET status = 'idle' WHERE instance_id = ? AND status = 'blocked_on_ticket'"
-        ).run(tk.from_instance_id);
+        syncTicketBlockedFlag(db, tk.from_instance_id);
       }
       db.query(
-        `INSERT OR IGNORE INTO brain_inbox_events (instance_id, idempotency_key, event_type, urgent, payload, created_at)
-         VALUES (?, ?, 'ticket_timed_out', 1, ?, ?)`
+        `INSERT OR IGNORE INTO brain_inbox_events (instance_id, target_session_id, idempotency_key, event_type, urgent, payload, created_at)
+         VALUES (?, ?, ?, 'ticket_timed_out', 1, ?, ?)`
       ).run(
         tk.from_instance_id,
+        getHomeSessionId(db, tk.from_instance_id),
         `ticket_timed_out:${tk.ticket_id}`,
         JSON.stringify({ ticket_id: tk.ticket_id, title: tk.title }),
         now

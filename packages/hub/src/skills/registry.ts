@@ -3,6 +3,7 @@ import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, st
 import { homedir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import type { Database } from "bun:sqlite";
+import { getSpawnSyncPlatformOptions, isPathInside } from "../platform/index.ts";
 
 export function getSkillsRegistryRoot(): string {
   return process.env.NUDGE_SKILLS_REGISTRY ?? join(homedir(), ".nudge", "skills_registry");
@@ -13,7 +14,7 @@ function collectFilesSorted(root: string, dir = root, acc: string[] = []): strin
     const full = join(dir, entry);
     const st = statSync(full);
     if (st.isDirectory()) collectFilesSorted(root, full, acc);
-    else if (st.isFile()) acc.push(relative(root, full));
+    else if (st.isFile()) acc.push(relative(root, full).replace(/\\/g, "/"));
   }
   return acc.sort();
 }
@@ -76,9 +77,15 @@ export function importGitSkill(
   const root = input.registryRoot ?? getSkillsRegistryRoot();
   const dst = join(root, input.skillId, input.version);
   mkdirSync(dst, { recursive: true });
-  const clone = Bun.spawnSync(["git", "clone", "--no-checkout", input.gitUrl, dst], { stdin: "ignore" });
+  const clone = Bun.spawnSync(["git", "clone", "--no-checkout", input.gitUrl, dst], {
+    stdin: "ignore",
+    ...getSpawnSyncPlatformOptions(),
+  });
   if (clone.exitCode !== 0) throw new Error(`git clone failed: ${clone.stderr.toString()}`);
-  const checkout = Bun.spawnSync(["git", "-C", dst, "checkout", input.commitSha], { stdin: "ignore" });
+  const checkout = Bun.spawnSync(["git", "-C", dst, "checkout", input.commitSha], {
+    stdin: "ignore",
+    ...getSpawnSyncPlatformOptions(),
+  });
   if (checkout.exitCode !== 0) throw new Error(`git checkout ${input.commitSha} failed`);
 
   const contentHash = computeDirectoryHash(dst);
@@ -101,6 +108,30 @@ export function setSkillStatus(
   db.query("UPDATE skills SET status = ? WHERE skill_id = ? AND version = ?").run(status, skillId, version);
 }
 
+export function bindSkillToBot(
+  db: Database,
+  botId: string,
+  skillId: string,
+  skillVersion: string,
+  scope: "brain" | "worker" | "both" = "both"
+): void {
+  const skill = db
+    .query("SELECT status FROM skills WHERE skill_id = ? AND version = ?")
+    .get(skillId, skillVersion) as { status: string } | null;
+  if (!skill || skill.status !== "approved") {
+    throw new Error(`Skill ${skillId}@${skillVersion} must be approved before binding`);
+  }
+  db.query(
+    `INSERT INTO bot_profile_skills (bot_id, skill_id, skill_version, scope)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(bot_id, skill_id) DO UPDATE SET skill_version = excluded.skill_version, scope = excluded.scope`
+  ).run(botId, skillId, skillVersion, scope);
+}
+
+export function unbindSkillFromBot(db: Database, botId: string, skillId: string): void {
+  db.query("DELETE FROM bot_profile_skills WHERE bot_id = ? AND skill_id = ?").run(botId, skillId);
+}
+
 export function bindSkillToInstance(
   db: Database,
   instanceId: string,
@@ -121,37 +152,118 @@ export function bindSkillToInstance(
   ).run(instanceId, skillId, skillVersion, scope);
 }
 
-export function readBoundSkill(
+export function disableSkillOnInstance(
   db: Database,
   instanceId: string,
+  skillId: string,
+  skillVersion: string
+): void {
+  db.query(
+    `INSERT INTO instance_skills (instance_id, skill_id, skill_version, scope, enabled)
+     VALUES (?, ?, ?, 'both', 0)
+     ON CONFLICT(instance_id, skill_id) DO UPDATE SET enabled = 0`
+  ).run(instanceId, skillId, skillVersion);
+}
+
+export function unbindSkillFromInstance(db: Database, instanceId: string, skillId: string): void {
+  db.query("DELETE FROM instance_skills WHERE instance_id = ? AND skill_id = ?").run(
+    instanceId,
+    skillId
+  );
+}
+
+export interface EffectiveSkill {
+  skill_id: string;
+  version: string;
+  name: string;
+  description: string;
+  content_hash: string;
+  scope: "brain" | "worker" | "both";
+  source: "bot" | "instance";
+}
+
+export function listEffectiveSkills(
+  db: Database,
+  botId: string,
+  instanceId: string | null,
+  scopes: Array<"brain" | "worker" | "both">
+): EffectiveSkill[] {
+  const allowed = new Set(scopes);
+  const byId = new Map<string, EffectiveSkill>();
+
+  const botRows = db
+    .query(
+      `SELECT bs.skill_id, bs.skill_version AS version, s.name, s.description, s.content_hash, bs.scope
+       FROM bot_profile_skills bs
+       JOIN skills s ON s.skill_id = bs.skill_id AND s.version = bs.skill_version
+       WHERE bs.bot_id = ? AND s.status = 'approved'`
+    )
+    .all(botId) as Array<Omit<EffectiveSkill, "source">>;
+
+  for (const r of botRows) {
+    if (allowed.has(r.scope)) {
+      byId.set(r.skill_id, { ...r, source: "bot" });
+    }
+  }
+
+  if (instanceId !== null) {
+    const instRows = db
+      .query(
+        `SELECT isx.skill_id, isx.skill_version AS version, s.name, s.description, s.content_hash, isx.scope, isx.enabled, s.status
+         FROM instance_skills isx
+         JOIN skills s ON s.skill_id = isx.skill_id AND s.version = isx.skill_version
+         WHERE isx.instance_id = ?`
+      )
+      .all(instanceId) as Array<Omit<EffectiveSkill, "source"> & { enabled: number; status: string }>;
+
+    for (const r of instRows) {
+      if (r.enabled === 0) {
+        byId.delete(r.skill_id);
+        continue;
+      }
+      if (r.status === "approved" && allowed.has(r.scope)) {
+        byId.set(r.skill_id, {
+          skill_id: r.skill_id,
+          version: r.version,
+          name: r.name,
+          description: r.description,
+          content_hash: r.content_hash,
+          scope: r.scope,
+          source: "instance",
+        });
+      }
+    }
+  }
+
+  return Array.from(byId.values());
+}
+
+export function readBoundSkill(
+  db: Database,
+  botId: string,
+  instanceId: string | null,
   skillId: string,
   filePath = "SKILL.md",
   registryRoot = getSkillsRegistryRoot()
 ): string {
-  const row = db
-    .query(
-      `SELECT isx.skill_version, s.status, s.content_hash
-       FROM instance_skills isx
-       JOIN skills s ON s.skill_id = isx.skill_id AND s.version = isx.skill_version
-       WHERE isx.instance_id = ? AND isx.skill_id = ? AND isx.enabled = 1 AND isx.scope IN ('brain', 'both')`
-    )
-    .get(instanceId, skillId) as { skill_version: string; status: string; content_hash: string } | null;
-  if (!row || row.status !== "approved") {
-    throw new Error(`Skill ${skillId} is not bound or not approved for this instance`);
+  const effective = listEffectiveSkills(db, botId, instanceId, ["brain", "both"]);
+  const row = effective.find((s) => s.skill_id === skillId);
+  if (!row) {
+    throw new Error(`Skill ${skillId} is not bound or not approved for this session`);
   }
-  const baseDir = resolve(registryRoot, skillId, row.skill_version);
+  const baseDir = resolve(registryRoot, skillId, row.version);
   if (computeDirectoryHash(baseDir) !== row.content_hash) {
-    throw new Error(`Skill integrity mismatch (content_hash) for ${skillId}@${row.skill_version}`);
+    throw new Error(`Skill integrity mismatch (content_hash) for ${skillId}@${row.version}`);
   }
   const target = resolve(baseDir, filePath);
-  if (!target.startsWith(baseDir + "/")) {
+  if (!isPathInside(target, baseDir)) {
     throw new Error("Path traversal blocked");
   }
   return readFileSync(target, "utf8");
 }
 
 /**
- * Copies worker/both approved skills into worktree .nudge/skills/ with file-only chmod a-w (v5.4 V53-3).
+ * Copies worker/both approved skills (Bot-level + Instance override) into worktree .nudge/skills/.
  */
 export function mountWorkerSkills(
   db: Database,
@@ -159,20 +271,18 @@ export function mountWorkerSkills(
   worktreePath: string,
   registryRoot = getSkillsRegistryRoot()
 ): number {
-  const rows = db
-    .query(
-      `SELECT isx.skill_id, isx.skill_version, s.content_hash
-       FROM instance_skills isx
-       JOIN skills s ON s.skill_id = isx.skill_id AND s.version = isx.skill_version
-       WHERE isx.instance_id = ? AND isx.enabled = 1 AND isx.scope IN ('worker', 'both') AND s.status = 'approved'`
-    )
-    .all(instanceId) as Array<{ skill_id: string; skill_version: string; content_hash: string }>;
+  const inst = db
+    .query("SELECT bot_id FROM bot_instances WHERE instance_id = ?")
+    .get(instanceId) as { bot_id: string } | null;
+  if (!inst) return 0;
+
+  const rows = listEffectiveSkills(db, inst.bot_id, instanceId, ["worker", "both"]);
 
   for (const r of rows) {
-    const src = join(registryRoot, r.skill_id, r.skill_version);
+    const src = join(registryRoot, r.skill_id, r.version);
     if (!existsSync(src)) continue;
     if (computeDirectoryHash(src) !== r.content_hash) {
-      throw new Error(`Skill integrity check failed before mount: ${r.skill_id}@${r.skill_version}`);
+      throw new Error(`Skill integrity check failed before mount: ${r.skill_id}@${r.version}`);
     }
     const dst = join(worktreePath, ".nudge", "skills", r.skill_id);
     mkdirSync(dst, { recursive: true });

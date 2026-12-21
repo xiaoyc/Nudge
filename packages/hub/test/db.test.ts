@@ -3,38 +3,46 @@ import {
   insertMessage,
   listMessagesSinceRev,
   openDatabase,
+  seedDefaultProviders,
   upsertToolCallMessage,
   withImmediateTransaction,
 } from "../src/db/index.ts";
 
 function seedBasic(db: ReturnType<typeof openDatabase>) {
+  seedDefaultProviders(db, 100);
   db.exec(`
     INSERT INTO machines (machine_id, status, capabilities, last_seen_at) VALUES ('m1', 'online', '{}', 100);
     INSERT INTO projects (project_id, display_name, machine_id, repo_path, integration_branch, created_at)
       VALUES ('p1', 'Proj', 'm1', '/tmp/repo', 'nudge/p1/integration', 100);
-    INSERT INTO bot_profiles VALUES ('b1', 'Bot1', 100), ('b2', 'Bot2', 100);
+    INSERT INTO bot_profiles (bot_id, display_name, created_at) VALUES ('b1', 'Bot1', 100), ('b2', 'Bot2', 100);
     INSERT INTO channels VALUES
-      ('ch_b1', 'brain_chat', 'B1', 'open', 100),
-      ('ch_b2', 'brain_chat', 'B2', 'open', 100),
+      ('ch_s1', 'brain_chat', 'S1', 'open', 100),
+      ('ch_s2', 'brain_chat', 'S2', 'open', 100),
       ('ch_t1', 'task_chat', 'T1', 'open', 100),
       ('ch_t2', 'task_chat', 'T2', 'open', 100),
       ('ch_tk', 'ticket', 'TK', 'open', 100);
-    INSERT INTO bot_instances (instance_id, bot_id, project_id, display_name, brain_cli, worker_cli, brain_channel_id, created_at)
-      VALUES ('i1', 'b1', 'p1', 'I1', 'opencode acp', 'opencode acp', 'ch_b1', 100),
-             ('i2', 'b2', 'p1', 'I2', 'opencode acp', 'opencode acp', 'ch_b2', 100);
-    INSERT INTO turns (turn_id, channel_id, status, started_at) VALUES ('u1', 'ch_b1', 'running', 100);
-    INSERT INTO tasks (task_id, instance_id, channel_id, machine_id, slug, branch_name, status, brief, stall_alert_at, status_changed_at, created_at, updated_at)
-      VALUES ('t1', 'i1', 'ch_t1', 'm1', 'fix-pay', 'task/t1-fix-pay', 'running', 'b', 150, 100, 100, 150),
-             ('t2', 'i1', 'ch_t2', 'm1', 'fix-auth', 'task/t2-fix-auth', 'paused_guardrail', 'b', NULL, 160, 100, 160);
+    INSERT INTO bot_instances (instance_id, bot_id, project_id, display_name, created_at)
+      VALUES ('i1', 'b1', 'p1', 'I1', 100),
+             ('i2', 'b2', 'p1', 'I2', 100);
+    INSERT INTO sessions (session_id, bot_id, project_id, instance_id, channel_id, kind, title, provider_id, status, created_at, updated_at)
+      VALUES ('s1', 'b1', 'p1', 'i1', 'ch_s1', 'home', 'Home1', 'opencode', 'idle', 100, 100),
+             ('s2', 'b2', 'p1', 'i2', 'ch_s2', 'home', 'Home2', 'opencode', 'idle', 100, 100);
+    INSERT INTO turns (turn_id, channel_id, status, started_at) VALUES ('u1', 'ch_s1', 'running', 100);
+    INSERT INTO tasks (task_id, instance_id, origin_session_id, channel_id, machine_id, provider_id, slug, branch_name, status, brief, stall_alert_at, status_changed_at, created_at, updated_at)
+      VALUES ('t1', 'i1', 's1', 'ch_t1', 'm1', 'opencode', 'fix-pay', 'task/t1-fix-pay', 'running', 'b', 150, 100, 100, 150),
+             ('t2', 'i1', 's1', 'ch_t2', 'm1', 'codex', 'fix-auth', 'task/t2-fix-auth', 'paused_guardrail', 'b', NULL, 160, 100, 160);
   `);
 }
 
-describe("SQLite SSOT connection and schema v5.4", () => {
-  test("applies schema idempotently, passes FTS5 trigram and VACUUM", () => {
+describe("SQLite SSOT connection and schema v6.0.0", () => {
+  test("applies schema idempotently, seeds providers, passes FTS5 trigram and VACUUM", () => {
     const db = openDatabase(":memory:");
     seedBasic(db);
     const m = db.query("SELECT transport FROM machines WHERE machine_id = 'm1'").get() as { transport: string };
     expect(m.transport).toBe("local");
+
+    const provs = db.query("SELECT provider_id FROM providers ORDER BY provider_id").all() as Array<{ provider_id: string }>;
+    expect(provs.map((p) => p.provider_id)).toEqual(["agy", "claude", "codex", "opencode", "pi"]);
 
     db.exec(`
       INSERT INTO memory_docs (id, doc_id, bot_id, scope, project_id, kind, rel_path, title, content, byte_size, updated_at)
@@ -61,6 +69,56 @@ describe("SQLite SSOT connection and schema v5.4", () => {
     expect(items).toContain("integration_alert:p1@200");
     expect(items).toContain("task_stalled:t1@150");
     expect(items).toContain("task_guardrail:t2#1");
+    db.close();
+  });
+
+  test("enforces single home session per instance and per global bot, plus CHECK invariant", () => {
+    const db = openDatabase(":memory:");
+    seedBasic(db);
+    db.exec(`
+      INSERT INTO channels VALUES
+        ('ch_c1', 'brain_chat', 'C1', 'open', 100),
+        ('ch_c2', 'brain_chat', 'C2', 'open', 100),
+        ('ch_g1', 'brain_chat', 'G1', 'open', 100),
+        ('ch_g2', 'brain_chat', 'G2', 'open', 100),
+        ('ch_bad', 'brain_chat', 'Bad', 'open', 100),
+        ('ch_bad2', 'brain_chat', 'Bad2', 'open', 100);
+      INSERT INTO sessions (session_id, bot_id, project_id, instance_id, channel_id, kind, title, provider_id, status, created_at, updated_at)
+        VALUES ('c1', 'b1', 'p1', 'i1', 'ch_c1', 'chat', 'Codex chat', 'codex', 'idle', 100, 100),
+               ('c2', 'b1', 'p1', 'i1', 'ch_c2', 'chat', 'Claude chat', 'claude', 'idle', 100, 100),
+               ('g1', 'b1', NULL, NULL, 'ch_g1', 'home', 'Global Home', 'opencode', 'idle', 100, 100),
+               ('g2', 'b1', NULL, NULL, 'ch_g2', 'chat', 'Global Chat', 'codex', 'idle', 100, 100);
+    `);
+    // Duplicate instance home rejected
+    expect(() =>
+      db.exec(`
+        INSERT INTO sessions (session_id, bot_id, project_id, instance_id, channel_id, kind, title, provider_id, status, created_at, updated_at)
+          VALUES ('bad', 'b1', 'p1', 'i1', 'ch_bad', 'home', 'Dup Home', 'opencode', 'idle', 100, 100);
+      `)
+    ).toThrow();
+    // Duplicate global home rejected
+    expect(() =>
+      db.exec(`
+        INSERT INTO sessions (session_id, bot_id, project_id, instance_id, channel_id, kind, title, provider_id, status, created_at, updated_at)
+          VALUES ('bad2', 'b1', NULL, NULL, 'ch_bad2', 'home', 'Dup Global Home', 'opencode', 'idle', 100, 100);
+      `)
+    ).toThrow();
+    // Mismatched project_id / instance_id rejected by CHECK constraint
+    expect(() =>
+      db.exec(`
+        INSERT INTO sessions (session_id, bot_id, project_id, instance_id, channel_id, kind, title, provider_id, status, created_at, updated_at)
+          VALUES ('bad3', 'b1', 'p1', NULL, 'ch_bad2', 'chat', 'Bad', 'opencode', 'idle', 100, 100);
+      `)
+    ).toThrow();
+    expect(() =>
+      db.exec(`
+        INSERT INTO sessions (session_id, bot_id, project_id, instance_id, channel_id, kind, title, provider_id, status, created_at, updated_at)
+          VALUES ('bad4', 'b1', NULL, 'i1', 'ch_bad2', 'chat', 'Bad', 'opencode', 'idle', 100, 100);
+      `)
+    ).toThrow();
+
+    const count = (db.query("SELECT COUNT(*) AS c FROM sessions WHERE bot_id = 'b1'").get() as { c: number }).c;
+    expect(count).toBe(5);
     db.close();
   });
 
@@ -111,17 +169,18 @@ describe("SQLite SSOT connection and schema v5.4", () => {
     db.close();
   });
 
-  test("cascades deletes on permission_requests, tickets, and nulls messages.turn_id", () => {
+  test("cascades deletes on mcp_sessions, permission_requests, tickets, and nulls messages.turn_id", () => {
     const db = openDatabase(":memory:");
     seedBasic(db);
     insertMessage(db, {
-      channelId: "ch_b1",
+      channelId: "ch_s1",
       turnId: "u1",
       senderRole: "brain",
-      senderId: "i1",
+      senderId: "s1",
       content: "hi",
     });
     db.exec(`
+      INSERT INTO mcp_sessions (nonce, session_id, role, issued_at) VALUES ('n1', 's1', 'brain', 100);
       INSERT INTO permission_requests (request_id, channel_id, task_id, instance_id, tool_name, detail, created_at)
         VALUES ('pr1', 'ch_t1', 't1', 'i1', 'bash', '{}', 100);
       INSERT INTO tickets (ticket_id, channel_id, from_instance_id, to_instance_id, title, details, created_at, updated_at)
@@ -134,10 +193,10 @@ describe("SQLite SSOT connection and schema v5.4", () => {
     db.exec("DELETE FROM bot_instances WHERE instance_id = 'i1';");
     const counts = db
       .query(
-        "SELECT (SELECT COUNT(*) FROM permission_requests) AS pr, (SELECT COUNT(*) FROM tickets) AS tk, (SELECT COUNT(*) FROM tasks) AS t"
+        "SELECT (SELECT COUNT(*) FROM mcp_sessions) AS ms, (SELECT COUNT(*) FROM permission_requests) AS pr, (SELECT COUNT(*) FROM tickets) AS tk, (SELECT COUNT(*) FROM tasks) AS t, (SELECT COUNT(*) FROM sessions WHERE instance_id = 'i1') AS s"
       )
-      .get() as { pr: number; tk: number; t: number };
-    expect(counts).toEqual({ pr: 0, tk: 0, t: 0 });
+      .get() as { ms: number; pr: number; tk: number; t: number; s: number };
+    expect(counts).toEqual({ ms: 0, pr: 0, tk: 0, t: 0, s: 0 });
     db.close();
   });
 
@@ -146,7 +205,7 @@ describe("SQLite SSOT connection and schema v5.4", () => {
     seedBasic(db);
     expect(() =>
       withImmediateTransaction(db, () => {
-        db.exec("INSERT INTO bot_profiles VALUES ('b3', 'Bot3', 100);");
+        db.exec("INSERT INTO bot_profiles (bot_id, display_name, created_at) VALUES ('b3', 'Bot3', 100);");
         throw new Error("boom");
       })
     ).toThrow("boom");

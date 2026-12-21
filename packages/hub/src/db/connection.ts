@@ -57,14 +57,14 @@ export function migrateDatabase(db: Database): void {
   `);
   const existing = db
     .query("SELECT version FROM schema_migrations WHERE version = ?")
-    .get("v5.4.0") as { version: string } | null;
+    .get("v6.1.0") as { version: string } | null;
   if (existing) return;
 
   const schemaPath = resolve(import.meta.dir, "schema.sql");
   const sql = readFileSync(schemaPath, "utf8");
   db.exec(sql);
   db.query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)").run(
-    "v5.4.0",
+    "v6.1.0",
     Date.now()
   );
 }

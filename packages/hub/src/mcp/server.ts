@@ -1,13 +1,13 @@
 import type { Database } from "bun:sqlite";
 import { McpAuthError, type ScopeResolver } from "./auth.ts";
-import { callPhase1Tool, PHASE1_TOOL_DEFINITIONS } from "./tools.ts";
+import { callPhase1Tool, getToolDefinitionsForScope } from "./tools.ts";
 
 export interface McpServerOptions {
   db: Database;
   scopeResolver: ScopeResolver;
   hostname?: string;
   port?: number;
-  allowedWorkerClis?: string[];
+  allowedWorkerProviders?: string[];
   onSteerAbsorbed?: (absorbedIds: number[]) => void;
 }
 
@@ -69,7 +69,7 @@ export function startMcpServer(opts: McpServerOptions) {
         return Response.json({
           jsonrpc: "2.0",
           id,
-          result: { tools: PHASE1_TOOL_DEFINITIONS },
+          result: { tools: getToolDefinitionsForScope(scope) },
         });
       }
 
@@ -78,7 +78,7 @@ export function startMcpServer(opts: McpServerOptions) {
         const result = callPhase1Tool(
           {
             db: opts.db,
-            allowedWorkerClis: opts.allowedWorkerClis,
+            allowedWorkerProviders: opts.allowedWorkerProviders,
             onSteerAbsorbed: opts.onSteerAbsorbed,
           },
           scope,

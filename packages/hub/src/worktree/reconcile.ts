@@ -11,7 +11,7 @@ import { findWorktreePathByBranch, gitRevParse, listWorktrees, runGit, type WtRu
 export interface ReconcileSummary {
   cancelledTurns: number;
   expiredPermissions: number;
-  resetBusyInstances: number;
+  resetBusySessions: number;
   reconciledTasks: number;
   recoveredMergedTasks: number;
   requeuedOutbox: number;
@@ -37,14 +37,14 @@ export async function reconcileOnStartup(
   const summary: ReconcileSummary = {
     cancelledTurns: 0,
     expiredPermissions: 0,
-    resetBusyInstances: 0,
+    resetBusySessions: 0,
     reconciledTasks: 0,
     recoveredMergedTasks: 0,
     requeuedOutbox: 0,
     revokedMcpSessions: 0,
   };
 
-  // Step 1: clean zombie runtime states
+  // Step 1: clean zombie runtime states (stdio pipes cannot survive Hub restart)
   withImmediateTransaction(db, () => {
     summary.cancelledTurns = db
       .query("UPDATE turns SET status = 'cancelled', ended_at = ? WHERE status = 'running'")
@@ -52,10 +52,8 @@ export async function reconcileOnStartup(
     summary.expiredPermissions = db
       .query("UPDATE permission_requests SET status = 'expired', decided_at = ? WHERE status = 'pending'")
       .run(now).changes;
-    summary.resetBusyInstances = db
-      .query(
-        "UPDATE bot_instances SET status = CASE WHEN status = 'busy' THEN 'idle' ELSE status END, brain_runtime_id = NULL"
-      )
+    summary.resetBusySessions = db
+      .query("UPDATE sessions SET status = 'idle', runtime_id = NULL WHERE status = 'busy' OR runtime_id IS NOT NULL")
       .run().changes;
     db.query("UPDATE tasks SET runtime_id = NULL WHERE runtime_id IS NOT NULL").run();
   });
@@ -130,9 +128,11 @@ export async function reconcileOnStartup(
               project.project_id
             );
             db.query(
-              `INSERT OR IGNORE INTO brain_inbox_events (instance_id, idempotency_key, event_type, urgent, payload, created_at)
-               VALUES (?, ?, 'task_merged', 0, ?, ?)`
+              `INSERT OR IGNORE INTO brain_inbox_events (instance_id, target_session_id, idempotency_key, event_type, urgent, payload, created_at)
+               VALUES (?, COALESCE(?, (SELECT session_id FROM sessions WHERE instance_id = ? AND kind = 'home' LIMIT 1)), ?, 'task_merged', 0, ?, ?)`
             ).run(
+              task.instance_id,
+              task.origin_session_id ?? null,
               task.instance_id,
               `task_merged:${task.task_id}:${actualTip}`,
               JSON.stringify({ task_id: task.task_id, slug: task.slug, merged_sha: actualTip }),

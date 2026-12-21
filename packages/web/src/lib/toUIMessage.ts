@@ -42,7 +42,7 @@ export function toUIMessages(rows: MessageRow[]): NudgeUiMessage[] {
               meta,
             }
           : row.kind === "system"
-            ? { type: "system", text: row.content }
+            ? { type: "system", text: row.content, meta }
             : { type: "text", text: row.content };
     return {
       id: String(row.id),

@@ -1,5 +1,11 @@
 import { existsSync, readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
+import {
+  buildShellCommand,
+  getSpawnPlatformOptions,
+  killProcessTree,
+  resolveSpawnCommand,
+} from "../platform/index.ts";
 import type {
   ExecOptions,
   ExecResult,
@@ -34,12 +40,13 @@ export class HcTransport implements ExecutorTransport {
   async spawn(machine: string, spec: SpawnSpec): Promise<RuntimeHandle> {
     const cmdArgv = spec.wrapper?.length ? [...spec.wrapper, ...spec.argv] : [...spec.argv];
     const argv = [this.hcBin, "stream", "--on", machine, "--cwd", spec.cwd, "--", ...cmdArgv];
-    const proc = Bun.spawn(argv, {
+    const resolved = resolveSpawnCommand(argv, spec.env);
+    const proc = Bun.spawn(resolved.argv, {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
-      env: spec.env ? { ...process.env, ...spec.env } : process.env,
-      detached: true,
+      env: resolved.env,
+      ...getSpawnPlatformOptions(),
     });
     const runtimeId = `hc:${machine}:${proc.pid}`;
     const entry = {
@@ -103,22 +110,20 @@ export class HcTransport implements ExecutorTransport {
   async kill(h: RuntimeHandle, signal: NodeJS.Signals = "SIGTERM"): Promise<void> {
     const entry = this.entries.get(h.runtimeId);
     if (!entry || entry.exited) return;
-    try {
-      process.kill(-h.pid, signal);
-    } catch {
-      entry.proc.kill(signal);
-    }
+    await killProcessTree(h.pid, entry.proc, signal);
   }
 
   async exec(machine: string, argv: string[], opts?: ExecOptions): Promise<ExecResult> {
     const args = [this.hcBin, "exec", "--on", machine];
     if (opts?.cwd) args.push("--cwd", opts.cwd);
     args.push("--", ...argv);
-    const proc = Bun.spawn(args, {
+    const resolved = resolveSpawnCommand(args, opts?.env);
+    const proc = Bun.spawn(resolved.argv, {
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
-      env: opts?.env ? { ...process.env, ...opts.env } : process.env,
+      env: resolved.env,
+      ...getSpawnPlatformOptions(),
     });
     const [stdout, stderr, code] = await Promise.all([
       new Response(proc.stdout).text(),
@@ -138,7 +143,12 @@ export class HcTransport implements ExecutorTransport {
       if (actual !== sha256.toLowerCase()) throw new Error(`sha256 mismatch for ${localPath}`);
     }
     const cmd = `tar -czf - -C ${JSON.stringify(localPath)} . | ${JSON.stringify(this.hcBin)} exec -i --on ${JSON.stringify(machine)} -- sh -c ${JSON.stringify(`mkdir -p ${remotePath} && tar -xzf - -C ${remotePath}`)}`;
-    const proc = Bun.spawn(["sh", "-c", cmd], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const proc = Bun.spawn(buildShellCommand(cmd), {
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      ...getSpawnPlatformOptions(),
+    });
     const code = await proc.exited;
     if (code !== 0) {
       throw new Error(`HcTransport.put failed (${code}): ${await new Response(proc.stderr).text()}`);
@@ -146,10 +156,13 @@ export class HcTransport implements ExecutorTransport {
   }
 
   async forward(machine: string, localPort: number, remotePort: number): Promise<Bun.Subprocess> {
-    return Bun.spawn([this.hcBin, "forward", machine, `${localPort}:${remotePort}`], {
+    const resolved = resolveSpawnCommand([this.hcBin, "forward", machine, `${localPort}:${remotePort}`]);
+    return Bun.spawn(resolved.argv, {
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
+      env: resolved.env,
+      ...getSpawnPlatformOptions(),
     });
   }
 }
