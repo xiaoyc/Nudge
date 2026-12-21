@@ -8,7 +8,7 @@
   "scripts": {
     "typecheck": "tsc -p packages/shared/tsconfig.json --noEmit && tsc -p packages/hub/tsconfig.json --noEmit",
     "test": "bun test",
-    "dev:hub": "bun --watch packages/hub/src/index.ts",
+    "dev:hub": "bun --watch packages/hub/src/main.ts",
     "dev:web": "bun --cwd packages/web run dev"
   },
   "devDependencies": {

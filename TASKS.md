@@ -9,7 +9,7 @@
 | :--- | :--- | :---: | :---: | :---: | :---: |
 | **M0** | 项目更名、建仓与基线冻结 | 5 | 5 | 0 | 0 |
 | **Phase 0** | 4 项纯本地前置探针 | 4 | 4 | 0 | 0 |
-| **Phase 1a** | 主从最小闭环（约 2 周） | 14 | 7 | 0 | 7 |
+| **Phase 1a** | 主从最小闭环（约 2 周） | 14 | 12 | 0 | 2 |
 | **Phase 1b** | 主力体验补齐 | 6 | 0 | 0 | 6 |
 | **Phase 2** | SSOT 记忆 + 会话轮换 + Skill | 6 | 0 | 0 | 6 |
 | **Phase 3** | 跨 Bot 工单 + 多 CLI + 上云/加固 | 5 | 0 | 0 | 5 |
@@ -63,15 +63,15 @@
   - 设计依据：§2.3 S3、§9.2 · 依赖：P0-04、P1A-02 · DoD：续接换新 nonce 旧 token 立即失效，绝不信任模型传参身份
 - [x] **P1A-07** 实现 HTTP MCP Server（派活组 5 工具）与 `BEGIN IMMEDIATE` 逐消息门禁（两档：`queued` + `redirect` 保护）
   - 设计依据：§6.1.3、§9.2 · 依赖：P1A-05、P1A-06 · DoD：`redirect` 仅拒绝工具调用、绝不置 `absorbed_at`、绝不丢弃排队消息
-- [ ] **P1A-08** 实现 Worktrunk 封装与 `nudge-prepare`（4 步幂等 + `prep_step` 断点 + `WORKTRUNK_CONFIG_PATH` 隔离 + `_brain_ro` 初始化）
+- [x] **P1A-08** 实现 Worktrunk 封装与 `nudge-prepare`（4 步幂等 + `prep_step` 断点 + `WORKTRUNK_CONFIG_PATH` 隔离 + `_brain_ro` 初始化）
   - 设计依据：§5.1、§5.3 · 依赖：P0-02、P1A-02 · DoD：任意步失败可 `-f -D` 回滚并释放端口，`.nudge/` 已写入 `.git/info/exclude`
-- [ ] **P1A-09** 实现 `end_turn` 提交契约、项目级合并锁、`wt merge --no-remove`（基线未变 `--no-hooks`）、`wt remove -D` 与 `promote`（push + PR）
+- [x] **P1A-09** 实现 `end_turn` 提交契约、项目级合并锁、`wt merge --no-remove`（基线未变 `--no-hooks`）、`wt remove -D` 与 `promote`（push + PR）
   - 设计依据：§5.3、§5.4、§10.1 · 依赖：P1A-08 · DoD：基线漂移退回 `waiting_review`；`_brain_ro` 同步含 `index.lock` 退避重试；端口仅在 `resources_released_at` 置位后释放
-- [ ] **P1A-10** 实现 §10.1 核心状态机与 §6.3 6 步启动对账（含 `merging` 退回重刷 `base_sha/head_sha` 与 `_brain_ro` 自愈）
+- [x] **P1A-10** 实现 §10.1 核心状态机与 §6.3 6 步启动对账（含 `merging` 退回重刷 `base_sha/head_sha` 与 `_brain_ro` 自愈）
   - 设计依据：§6.3、§10.1 · 依赖：P1A-09 · DoD：强杀重启后无僵尸 `running` turn / `pending` permission / `busy` 实例
-- [ ] **P1A-11** 实现极简 `outbox_events` 40 行租约轮询器与 `brain_inbox_events` 精确快照消费
+- [x] **P1A-11** 实现极简 `outbox_events` 40 行租约轮询器与 `brain_inbox_events` 精确快照消费
   - 设计依据：§6.1、§9.1 · 依赖：P1A-02、P1A-05 · DoD：思考期间新到事件不被误置 `consumed_at`；`end_turn` 后复查新事件；双重门控生效
-- [ ] **P1A-12** 实现 Console（`PORT_UI`）/ MCP（`PORT_MCP`）分端口监听、基础登录/Cookie/CSRF、`audit_log` 与 20 行移动推送钩子
+- [x] **P1A-12** 实现 Console（`PORT_UI`）/ MCP（`PORT_MCP`）分端口监听、基础登录/Cookie/CSRF、`audit_log` 与 20 行移动推送钩子
   - 设计依据：§2.3 S1/S2、§8.3 · 依赖：P1A-07 · DoD：Tailscale Serve 可访问控制台，MCP 仅绑 `127.0.0.1`
 - [ ] **P1A-13** 搭建 Web/PWA 外壳（`shadcn/ui` + `vercel/ai-elements` + `toUIMessage()` + Cumora 布局 + 主从任务树 + Subagent 独立详情页）
   - 设计依据：§8.4、§8.5 · 依赖：P1A-05、P1A-12 · DoD：派发卡片、任务树与独立聊天流实时联动，手机 `<768px` 悬浮底栏可用
